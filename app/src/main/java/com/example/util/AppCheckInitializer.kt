@@ -3,63 +3,76 @@ package com.example.util
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import com.example.BuildConfig
+import androidx.annotation.VisibleForTesting
+import com.example.core.firebase.FirebaseBootstrap
 import com.google.firebase.FirebaseApp
-import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
-import com.google.firebase.appcheck.recaptcha.RecaptchaAppCheckProviderFactory
+import java.util.concurrent.atomic.AtomicBoolean
 
-private const val TAG = "AppCheckInit"
+object AppCheckInitializer {
+    private const val TAG = "AppCheckInit"
+    private val installed = AtomicBoolean(false)
 
-private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
-private const val DEBUG_STORE_PREFIX = "com.google.firebase.appcheck.debug.store."
-private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
-private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
+    val isInstalled: Boolean
+        get() = installed.get()
 
-fun configureAppCheck(context: Context, intent: Intent?) {
-    try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
-        }
+    /**
+     * Safely initializes Firebase App Check once per process.
+     * Returns true if App Check is installed, false if Firebase is unconfigured (offline/guest mode)
+     * or initialization could not be completed.
+     */
+    fun initialize(context: Context, intent: Intent? = null): Boolean {
+        val appContext = context.applicationContext ?: context
+        val firebaseApp = resolveOrInitializeFirebaseApp(appContext) ?: return false
 
-        if (BuildConfig.DEBUG) {
-            val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
-
-            if (!debugToken.isNullOrEmpty()) {
-                val persistenceKey = FirebaseApp.getInstance().persistenceKey
-                val prefs = context.getSharedPreferences(
-                    "$DEBUG_STORE_PREFIX$persistenceKey",
-                    Context.MODE_PRIVATE
-                )
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
-                Log.d(TAG, "App Check debug secret configured successfully.")
-            } else {
-                Log.w(TAG, "No debug token found in Intent extra.")
-            }
-
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                DebugAppCheckProviderFactory.getInstance()
-            )
-            Log.d(TAG, "DebugAppCheckProviderFactory installed.")
-        } else {
-            val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
-            if (resId != 0) {
-                val siteKey = context.getString(resId)
-                if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                        RecaptchaAppCheckProviderFactory.getInstance(siteKey)
-                    )
-                    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
-                } else {
-                    Log.e(TAG, "recaptcha_site_key resource string is blank.")
+        if (installed.compareAndSet(false, true)) {
+            return try {
+                val ok = AppCheckPlatformInstaller.install(appContext, firebaseApp, intent)
+                if (!ok) {
+                    installed.set(false)
                 }
-            } else {
-                Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+                ok
+            } catch (e: Exception) {
+                installed.set(false)
+                Log.w(TAG, "Failed to install Firebase App Check provider", e)
+                false
             }
         }
-    } catch (e: Exception) {
-        Log.e(TAG, "Failed to initialize Firebase App Check", e)
+
+        // Already initialized: in debug builds, honor a launch-intent token if newly supplied.
+        return try {
+            if (AppCheckPlatformInstaller.applyDebugTokenIfPresent(appContext, firebaseApp, intent)) {
+                AppCheckPlatformInstaller.install(appContext, firebaseApp, intent)
+            }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to apply late App Check debug token", e)
+            true
+        }
     }
+
+    private fun resolveOrInitializeFirebaseApp(appContext: Context): FirebaseApp? {
+        if (!FirebaseBootstrap.isConfigured(appContext)) {
+            return null
+        }
+        return try {
+            FirebaseApp.getApps(appContext).firstOrNull()
+                ?: FirebaseApp.getInstance()
+        } catch (e: Exception) {
+            Log.i(TAG, "Firebase not configured; running in offline-first mode: ${e.message}")
+            null
+        }
+    }
+
+    @VisibleForTesting
+    internal fun resetForTesting() {
+        installed.set(false)
+    }
+}
+
+/**
+ * Backward-compatible entrypoint invoked by MainActivity.onCreate().
+ * Safe and idempotent after CameraScoutApplication.onCreate().
+ */
+fun configureAppCheck(context: Context, intent: Intent? = null) {
+    AppCheckInitializer.initialize(context, intent)
 }

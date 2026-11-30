@@ -15,11 +15,14 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
+import org.junit.Assume
 import org.junit.Before
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import java.net.InetSocketAddress
+import java.net.Socket
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE)
@@ -32,6 +35,12 @@ abstract class FirestoreEmulatorTestBase {
 
   @Before
   open fun setUpFirebase() {
+    Assume.assumeTrue(
+      "Firebase Auth ($EMULATOR_HOST:$AUTH_PORT) & Firestore ($EMULATOR_HOST:$FIRESTORE_PORT) emulators not running",
+      isPortReachable(EMULATOR_HOST, AUTH_PORT) &&
+        isPortReachable(EMULATOR_HOST, FIRESTORE_PORT)
+    )
+
     val context = ApplicationProvider.getApplicationContext<Context>()
     val resId = context.resources.getIdentifier("firestore_database_id", "string", context.packageName)
     databaseId = if (resId != 0) context.getString(resId) else "demo-database"
@@ -64,7 +73,20 @@ abstract class FirestoreEmulatorTestBase {
 
   @After
   open fun tearDownFirebase() {
-    auth.signOut()
+    if (::auth.isInitialized) {
+      auth.signOut()
+    }
+  }
+
+  private fun isPortReachable(host: String, port: Int, timeoutMs: Int = EMULATOR_PROBE_TIMEOUT_MS): Boolean {
+    return try {
+      Socket().use { socket ->
+        socket.connect(InetSocketAddress(host, port), timeoutMs)
+        true
+      }
+    } catch (_: Exception) {
+      false
+    }
   }
 
   protected suspend fun signInTestUser(email: String): String = withContext(Dispatchers.IO) {
@@ -94,5 +116,6 @@ abstract class FirestoreEmulatorTestBase {
     const val PROJECT_ID = "demo-no-project"
     const val DEFAULT_PASSWORD = "password123"
     const val AUTH_TIMEOUT_MS = 5000L
+    const val EMULATOR_PROBE_TIMEOUT_MS = 250
   }
 }
