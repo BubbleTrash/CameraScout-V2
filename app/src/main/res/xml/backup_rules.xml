@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Strict allow-list: back up only non-sensitive DataStore UI/scanner preferences on API 24-30.
+         Room SQLite databases and Firebase Auth/AppCheck SharedPreferences are automatically excluded. -->
+    <include domain="file" path="datastore/" />
+</full-backup-content>

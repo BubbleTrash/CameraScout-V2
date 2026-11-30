@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-camerasc-d923a5a9-1a57-490f-90ac-0c20e6a628cf</string>
+    <string name="recaptcha_site_key" translatable="false">6LdSeRMuAAAAAOn7-bywDHm0g6R6mV7UVLs6tyCg</string>
+</resources>

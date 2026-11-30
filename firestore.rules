@@ -1,0 +1,189 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDetectionType(val) {
+      return val is string && val in ['OPTICAL_IR', 'LENS_REFLECTION', 'AI_OBJECT', 'MAGNETIC_RF', 'NETWORK_SIGNAL', 'PROXIMITY_SONAR'];
+    }
+
+    function isValidThreatLevel(val) {
+      return val is string && val in ['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'];
+    }
+
+    function isValidStatus(val) {
+      return val is string && val in ['ACTIVE', 'RESOLVED', 'FALSE_POSITIVE'];
+    }
+
+    function isValidScanLog(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             isValidDetectionType(data.detectionType) &&
+             isValidThreatLevel(data.threatLevel) &&
+             isValidStatus(data.status) &&
+             data.roomLocation is string && data.roomLocation.size() >= 1 && data.roomLocation.size() <= 120 &&
+             data.sensorSummary is string && data.sensorSummary.size() <= 500 &&
+             data.aiAnalysis is string && data.aiAnalysis.size() <= 2500 &&
+             data.confidenceScore is int && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
+             (data.peakMagnitudeUt is int || data.peakMagnitudeUt is float) && data.peakMagnitudeUt >= 0 && data.peakMagnitudeUt <= 100000 &&
+             data.signalStrengthDbm is int && data.signalStrengthDbm >= -150 && data.signalStrengthDbm <= 50 &&
+             data.macOrBssid is string && data.macOrBssid.size() <= 100 &&
+             data.notes is string && data.notes.size() <= 2000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/scan_logs/{logId} {
+      allow get: if isSignedIn() && request.auth.uid == userId && isValidId(userId) && isValidId(logId);
+      allow list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(userId) &&
+                       isValidId(logId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'title', 'detectionType', 'threatLevel', 'status',
+                         'roomLocation', 'sensorSummary', 'aiAnalysis', 'confidenceScore',
+                         'peakMagnitudeUt', 'signalStrengthDbm', 'macOrBssid', 'notes',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'detectionType', 'threatLevel', 'status',
+                         'roomLocation', 'sensorSummary', 'aiAnalysis', 'confidenceScore',
+                         'peakMagnitudeUt', 'signalStrengthDbm', 'macOrBssid', 'notes',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidScanLog(incoming());
+
+      allow update: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(userId) &&
+                       isValidId(logId) &&
+                       isValidScanLog(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'threatLevel', 'status', 'roomLocation', 'notes', 'aiAnalysis', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(userId) &&
+                       isValidId(logId) &&
+                       existing().userId == request.auth.uid;
+    }
+
+    function isValidSignatureCategory(val) {
+      return val is string && val in [
+        'SECURITY_CAMERA', 'HIDDEN_CAMERA', 'LISTENING_DEVICE', 'TRACKER_RF_BUG',
+        'CONSUMER_ELECTRONICS', 'NETWORK_INFRASTRUCTURE', 'SMART_HOME_SENSOR'
+      ];
+    }
+
+    function isValidShapeGeometry(val) {
+      return val is string && val in [
+        'CIRCULAR_APERTURE_DOME', 'COMPACT_RECT_BLOCK', 'WIDE_GRILLE_HOUSING', 'VERTICAL_WALL_PLATE'
+      ];
+    }
+
+    function isNumber(val) {
+      return val is int || val is float;
+    }
+
+    function isValidCustomDeviceSignature(data) {
+      return data.userId is string && data.userId == request.auth.uid && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             isValidSignatureCategory(data.category) &&
+             isValidThreatLevel(data.threatLevel) &&
+             data.cameraAppearance is string && data.cameraAppearance.size() >= 1 && data.cameraAppearance.size() <= 800 &&
+             data.irCameraLook is string && data.irCameraLook.size() <= 400 &&
+             data.glintCameraLook is string && data.glintCameraLook.size() <= 400 &&
+             isValidShapeGeometry(data.shapeGeometry) &&
+             isNumber(data.aspectRatioMin) && data.aspectRatioMin >= 0.1 && data.aspectRatioMin <= 10.0 &&
+             isNumber(data.aspectRatioMax) && data.aspectRatioMax >= data.aspectRatioMin && data.aspectRatioMax <= 10.0 &&
+             data.hasDarkApertureCore is bool &&
+             data.emitsNearIr is bool &&
+             data.hasRetroReflectiveGlint is bool &&
+             isNumber(data.expectedMagneticMinUt) && data.expectedMagneticMinUt >= 0 && data.expectedMagneticMinUt <= 5000 &&
+             isNumber(data.expectedMagneticMaxUt) && data.expectedMagneticMaxUt >= data.expectedMagneticMinUt && data.expectedMagneticMaxUt <= 5000 &&
+             data.acRippleExpected is bool &&
+             data.wirelessSignatureHint is string && data.wirelessSignatureHint.size() <= 400 &&
+             data.commonConcealmentHosts is string && data.commonConcealmentHosts.size() <= 400 &&
+             data.inspectionChecklist is string && data.inspectionChecklist.size() <= 800 &&
+             data.activeInDetector is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/custom_device_signatures/{signatureId} {
+      allow get: if isSignedIn() && request.auth.uid == userId && isValidId(userId) && isValidId(signatureId);
+      allow list: if isSignedIn() && request.auth.uid == userId;
+
+      allow create: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(userId) &&
+                       isValidId(signatureId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'name', 'category', 'threatLevel', 'cameraAppearance',
+                         'irCameraLook', 'glintCameraLook', 'shapeGeometry',
+                         'aspectRatioMin', 'aspectRatioMax', 'hasDarkApertureCore',
+                         'emitsNearIr', 'hasRetroReflectiveGlint', 'expectedMagneticMinUt',
+                         'expectedMagneticMaxUt', 'acRippleExpected', 'wirelessSignatureHint',
+                         'commonConcealmentHosts', 'inspectionChecklist', 'activeInDetector',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'name', 'category', 'threatLevel', 'cameraAppearance',
+                         'irCameraLook', 'glintCameraLook', 'shapeGeometry',
+                         'aspectRatioMin', 'aspectRatioMax', 'hasDarkApertureCore',
+                         'emitsNearIr', 'hasRetroReflectiveGlint', 'expectedMagneticMinUt',
+                         'expectedMagneticMaxUt', 'acRippleExpected', 'wirelessSignatureHint',
+                         'commonConcealmentHosts', 'inspectionChecklist', 'activeInDetector',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidCustomDeviceSignature(incoming());
+
+      allow update: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(userId) &&
+                       isValidId(signatureId) &&
+                       isValidCustomDeviceSignature(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'category', 'threatLevel', 'cameraAppearance',
+                         'irCameraLook', 'glintCameraLook', 'shapeGeometry',
+                         'aspectRatioMin', 'aspectRatioMax', 'hasDarkApertureCore',
+                         'emitsNearIr', 'hasRetroReflectiveGlint', 'expectedMagneticMinUt',
+                         'expectedMagneticMaxUt', 'acRippleExpected', 'wirelessSignatureHint',
+                         'commonConcealmentHosts', 'inspectionChecklist', 'activeInDetector',
+                         'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() &&
+                       request.auth.uid == userId &&
+                       isValidId(userId) &&
+                       isValidId(signatureId) &&
+                       existing().userId == request.auth.uid;
+    }
+  }
+}

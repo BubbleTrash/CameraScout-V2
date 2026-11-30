@@ -1,0 +1,154 @@
+{
+  "entities": {
+    "ScanLog": {
+      "title": "ScanLog",
+      "description": "Represents a recorded counter-surveillance detection or security audit log entry.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "The UID of the authenticated user who owns this scan log."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short summary title of the detected device or anomaly."
+        },
+        "detectionType": {
+          "type": "string",
+          "enum": ["OPTICAL_IR", "LENS_REFLECTION", "AI_OBJECT", "MAGNETIC_RF", "NETWORK_SIGNAL"],
+          "description": "Category of the sensor or scanner that triggered the detection."
+        },
+        "threatLevel": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"],
+          "description": "Assessed severity of the privacy threat."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "RESOLVED", "FALSE_POSITIVE"],
+          "description": "Current verification status of the detection."
+        },
+        "roomLocation": {
+          "type": "string",
+          "description": "Room or physical area inspected (e.g., Hotel Bedroom, Smoke Detector, Mirror)."
+        },
+        "sensorSummary": {
+          "type": "string",
+          "description": "Detailed telemetry reading (e.g., 142.5 uT peak, -38 dBm hidden SSID, 94% IR luminance)."
+        },
+        "aiAnalysis": {
+          "type": "string",
+          "description": "AI object recognition or security guidance notes."
+        },
+        "confidenceScore": {
+          "type": "integer",
+          "description": "Confidence percentage from 0 to 100."
+        },
+        "peakMagnitudeUt": {
+          "type": "number",
+          "description": "Peak magnetic/RF field reading in microteslas."
+        },
+        "signalStrengthDbm": {
+          "type": "integer",
+          "description": "Signal strength in dBm for Wi-Fi or Bluetooth transmitters."
+        },
+        "macOrBssid": {
+          "type": "string",
+          "description": "MAC address, BSSID, or hardware identifier if applicable."
+        },
+        "notes": {
+          "type": "string",
+          "description": "User-authored audit notes and physical inspection findings."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the log was created (must submit FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the log was last updated (must submit FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "detectionType",
+        "threatLevel",
+        "status",
+        "roomLocation",
+        "sensorSummary",
+        "aiAnalysis",
+        "confidenceScore",
+        "peakMagnitudeUt",
+        "signalStrengthDbm",
+        "macOrBssid",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomDeviceSignature": {
+      "title": "CustomDeviceSignature",
+      "description": "User-authored custom optical, IR, glint, magnetic, and RF device signature profile synced across devices.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase UID." },
+        "name": { "type": "string", "description": "Custom device profile name." },
+        "category": {
+          "type": "string",
+          "enum": ["HIDDEN_CAMERA", "LISTENING_DEVICE", "TRACKER_RF_BUG", "CONSUMER_ELECTRONICS", "NETWORK_INFRASTRUCTURE", "SMART_HOME_SENSOR"]
+        },
+        "threatLevel": {
+          "type": "string",
+          "enum": ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+        },
+        "cameraAppearance": { "type": "string" },
+        "irCameraLook": { "type": "string" },
+        "glintCameraLook": { "type": "string" },
+        "shapeGeometry": {
+          "type": "string",
+          "enum": ["CIRCULAR_APERTURE_DOME", "COMPACT_RECT_BLOCK", "WIDE_GRILLE_HOUSING", "VERTICAL_WALL_PLATE"]
+        },
+        "aspectRatioMin": { "type": "number" },
+        "aspectRatioMax": { "type": "number" },
+        "hasDarkApertureCore": { "type": "boolean" },
+        "emitsNearIr": { "type": "boolean" },
+        "hasRetroReflectiveGlint": { "type": "boolean" },
+        "expectedMagneticMinUt": { "type": "number" },
+        "expectedMagneticMaxUt": { "type": "number" },
+        "acRippleExpected": { "type": "boolean" },
+        "wirelessSignatureHint": { "type": "string" },
+        "commonConcealmentHosts": { "type": "string" },
+        "inspectionChecklist": { "type": "string" },
+        "activeInDetector": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId", "name", "category", "threatLevel", "cameraAppearance",
+        "irCameraLook", "glintCameraLook", "shapeGeometry",
+        "aspectRatioMin", "aspectRatioMax", "hasDarkApertureCore",
+        "emitsNearIr", "hasRetroReflectiveGlint", "expectedMagneticMinUt",
+        "expectedMagneticMaxUt", "acRippleExpected", "wirelessSignatureHint",
+        "commonConcealmentHosts", "inspectionChecklist", "activeInDetector",
+        "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/scan_logs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/ScanLog"
+      },
+      "description": "Per-user cloud storage for counter-surveillance scan logs and privacy dashboard audits."
+    },
+    "/users/{userId}/custom_device_signatures/{signatureId}": {
+      "schema": {
+        "$ref": "#/entities/CustomDeviceSignature"
+      },
+      "description": "Per-user cloud sync storage for custom camera and electronic device visual signature profiles."
+    }
+  }
+}

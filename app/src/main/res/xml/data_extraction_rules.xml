@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <!-- Strict allow-list: back up only non-sensitive DataStore UI/scanner preferences.
+         Room SQLite databases, Firebase Auth/AppCheck SharedPreferences, and temporary PDF
+         audit caches are automatically excluded by allow-list mode. -->
+    <cloud-backup>
+        <include domain="file" path="datastore/" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="datastore/" />
+    </device-transfer>
+</data-extraction-rules>

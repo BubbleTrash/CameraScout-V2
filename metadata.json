@@ -1,0 +1,6 @@
+{
+  "name": "CameraScout",
+  "description": "Hidden camera and bug detector with real-time infrared & lens reflection scanning, AI object recognition, magnetic/RF/network signal analysis, cloud scan logs, encrypted PDF audit exports, and covert dark mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
