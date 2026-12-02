@@ -1,0 +1,151 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 1,
+    "identityHash": "71bc33703c2b05fd8a060fbdc3f0690b",
+    "entities": [
+      {
+        "tableName": "device_signatures",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, `category` TEXT NOT NULL, `threatLevel` TEXT NOT NULL, `cameraAppearance` TEXT NOT NULL, `irCameraLook` TEXT NOT NULL, `glintCameraLook` TEXT NOT NULL, `shapeGeometry` TEXT NOT NULL, `aspectRatioMin` REAL NOT NULL, `aspectRatioMax` REAL NOT NULL, `hasDarkApertureCore` INTEGER NOT NULL, `emitsNearIr` INTEGER NOT NULL, `hasRetroReflectiveGlint` INTEGER NOT NULL, `expectedMagneticMinUt` REAL NOT NULL, `expectedMagneticMaxUt` REAL NOT NULL, `acRippleExpected` INTEGER NOT NULL, `wirelessSignatureHint` TEXT NOT NULL, `commonConcealmentHosts` TEXT NOT NULL, `inspectionChecklist` TEXT NOT NULL, `isActiveInDetector` INTEGER NOT NULL, `isCustomUserEntry` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "name",
+            "columnName": "name",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "category",
+            "columnName": "category",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "threatLevel",
+            "columnName": "threatLevel",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "cameraAppearance",
+            "columnName": "cameraAppearance",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "irCameraLook",
+            "columnName": "irCameraLook",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "glintCameraLook",
+            "columnName": "glintCameraLook",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "shapeGeometry",
+            "columnName": "shapeGeometry",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "aspectRatioMin",
+            "columnName": "aspectRatioMin",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "aspectRatioMax",
+            "columnName": "aspectRatioMax",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hasDarkApertureCore",
+            "columnName": "hasDarkApertureCore",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "emitsNearIr",
+            "columnName": "emitsNearIr",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hasRetroReflectiveGlint",
+            "columnName": "hasRetroReflectiveGlint",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expectedMagneticMinUt",
+            "columnName": "expectedMagneticMinUt",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "expectedMagneticMaxUt",
+            "columnName": "expectedMagneticMaxUt",
+            "affinity": "REAL",
+            "notNull": true
+          },
+          {
+            "fieldPath": "acRippleExpected",
+            "columnName": "acRippleExpected",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "wirelessSignatureHint",
+            "columnName": "wirelessSignatureHint",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "commonConcealmentHosts",
+            "columnName": "commonConcealmentHosts",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "inspectionChecklist",
+            "columnName": "inspectionChecklist",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isActiveInDetector",
+            "columnName": "isActiveInDetector",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "isCustomUserEntry",
+            "columnName": "isCustomUserEntry",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        }
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '71bc33703c2b05fd8a060fbdc3f0690b')"
+    ]
+  }
+}

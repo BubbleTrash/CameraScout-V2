@@ -1,8 +1,15 @@
 package com.example.data.repository
 
 import android.util.Log
+import com.example.core.clock.MonotonicClock
+import com.example.core.clock.SystemMonotonicClock
+import com.example.data.auth.SessionState
+import com.example.data.local.DeviceSignatureCategory
 import com.example.data.local.DeviceSignatureEntity
 import com.example.data.local.DeviceSignatureRepository
+import com.example.data.local.DeviceSignatureStore
+import com.example.data.local.SignatureIdNormalizer
+import com.example.data.local.SyncStatus
 import com.example.data.network.NetworkReconnectSource
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -18,6 +25,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -38,11 +47,19 @@ sealed interface SignatureCloudSyncState {
     data class Offline(val reason: String, val pendingCount: Int = 0) : SignatureCloudSyncState
 }
 
+typealias SignatureSyncUiState = SignatureCloudSyncState
+
 /**
- * Coordinates local Room seeding and bidirectional Firestore sync for user-authored custom
- * device signatures, including safe multi-device deletion reconciliation, offline queue
- * tracking, and one-tap cloud retry that flushes pending uploads/deletions and restarts
- * the real-time listener if it previously disconnected.
+ * Coordinates local Room seeding and multi-tenant, durable bidirectional Firestore sync for
+ * user-authored custom device signatures.
+ *
+ * Key V2 invariants:
+ * - Strict [currentUserId] scoping: User A's custom signatures never appear in User B's vault and
+ *   are NEVER uploaded to User B's Firestore path.
+ * - Persistent Room `syncState` outbox (`PENDING_UPSERT`) and tombstones (`PENDING_DELETE`) survive
+ *   full process restarts so deleted entries never resurrect from stale cloud snapshots.
+ * - Atomic `@Transaction` reconciliation via [DeviceSignatureRepository.reconcileCloudCustomSignaturesForOwner].
+ * - Explicit [stop] tears down both Firestore snapshot and network reconnect observers on sign-out.
  */
 class SignatureSyncCoordinator(
     private val localRepository: DeviceSignatureRepository,
@@ -50,20 +67,23 @@ class SignatureSyncCoordinator(
     private val currentUserId: String,
     private val networkReconnectSource: NetworkReconnectSource? = null,
     private val reconnectDebounceMs: Long = 1_500L,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: MonotonicClock = SystemMonotonicClock,
+    private val cloudWriteTimeoutMs: Long = 2_500L
 ) {
+    private val isCloudAccount: Boolean =
+        cloudPort != null &&
+            currentUserId.isNotBlank() &&
+            currentUserId != SessionState.LOCAL_GUEST_OWNER_ID
+
+    private val effectiveOwnerId: String =
+        currentUserId.ifBlank { SessionState.LOCAL_GUEST_OWNER_ID }
+
     private val _syncState = MutableStateFlow<SignatureCloudSyncState>(
-        if (cloudPort != null && currentUserId.isNotBlank()) {
-            SignatureCloudSyncState.Syncing
-        } else {
-            SignatureCloudSyncState.LocalOnly
-        }
+        if (isCloudAccount) SignatureCloudSyncState.Syncing else SignatureCloudSyncState.LocalOnly
     )
     val syncState: StateFlow<SignatureCloudSyncState> = _syncState.asStateFlow()
 
-    private val pendingLock = Any()
-    private val pendingUploadIds = mutableSetOf<String>()
-    private val pendingDeleteIds = mutableSetOf<String>()
     private val isRetrying = AtomicBoolean(false)
     private var hasCompletedInitialPush = false
 
@@ -83,13 +103,21 @@ class SignatureSyncCoordinator(
             }
         }
 
-        if (cloudPort == null || currentUserId.isBlank()) {
+        if (!isCloudAccount) {
             _syncState.value = SignatureCloudSyncState.LocalOnly
             return
         }
 
         startCloudObserver(scope)
         startNetworkReconnectObserver(scope)
+    }
+
+    fun stop() {
+        observerJob?.cancel()
+        observerJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        activeScope = null
     }
 
     @OptIn(FlowPreview::class)
@@ -111,16 +139,18 @@ class SignatureSyncCoordinator(
         }
     }
 
-    private fun hasPendingCloudWorkOrOffline(): Boolean {
+    private suspend fun hasPendingCloudWorkOrOffline(): Boolean {
         return _syncState.value is SignatureCloudSyncState.Offline || currentPendingCount() > 0
     }
 
-    private fun startCloudObserver(scope: CoroutineScope) {
-        if (cloudPort == null || currentUserId.isBlank()) return
+    private fun startCloudObserver(scope: CoroutineScope, showSyncingState: Boolean = true) {
+        if (!isCloudAccount || cloudPort == null) return
         observerJob?.cancel()
         observerJob = scope.launch(ioDispatcher) {
-            _syncState.value = SignatureCloudSyncState.Syncing
-            cloudPort.observeCustomSignatures(currentUserId)
+            if (showSyncingState) {
+                _syncState.value = SignatureCloudSyncState.Syncing
+            }
+            cloudPort.observeCustomSignatures(effectiveOwnerId)
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
@@ -150,61 +180,110 @@ class SignatureSyncCoordinator(
     }
 
     /**
-     * Reconciles a single incoming Firestore snapshot against local Room custom signatures.
-     * On the initial snapshot, local-only custom entries are uploaded rather than pruned.
-     * On subsequent snapshots, Firestore acts as the authoritative source of truth for
-     * multi-device deletions while protecting any IDs still in [pendingUploadIds].
+     * Reconciles a single incoming Firestore snapshot against Room custom signatures scoped strictly
+     * to [effectiveOwnerId].
+     *
+     * - Persistent Room `PENDING_DELETE` tombstones ALWAYS override stale cloud snapshots (surviving restarts).
+     * - On initial snapshot, local-only rows for [effectiveOwnerId] (created offline before first sync)
+     *   are uploaded rather than pruned.
+     * - On subsequent snapshots, atomic Room `@Transaction` reconciliation prunes multi-device cloud
+     *   deletions while protecting local `PENDING_UPSERT` rows and tombstones.
      */
     internal suspend fun handleCloudSnapshot(cloudSignatures: List<DeviceSignatureEntity>) {
-        val pendingDeletesSnapshot = synchronized(pendingLock) { pendingDeleteIds.toSet() }
-        // Ignore cloud entries that the user already deleted offline pending cloud deletion
-        val effectiveCloudSignatures = cloudSignatures.filter { it.id !in pendingDeletesSnapshot }
-        val cloudIds = effectiveCloudSignatures.map { it.id }.toSet()
+        if (!isCloudAccount) {
+            _syncState.value = SignatureCloudSyncState.LocalOnly
+            return
+        }
+        val scopedCloud = cloudSignatures.map {
+            it.copy(
+                id = SignatureIdNormalizer.canonicalId(it.id, prefix = "custom"),
+                isCustomUserEntry = true,
+                ownerUserId = effectiveOwnerId,
+                syncState = SyncStatus.SYNCED
+            )
+        }
+        val rawCloudIds = scopedCloud.map { it.id }.toSet()
 
-        synchronized(pendingLock) {
-            pendingUploadIds.removeAll(cloudIds)
-            // If cloud no longer has an ID that was pending deletion, clear it from pendingDeleteIds
-            val rawCloudIds = cloudSignatures.map { it.id }.toSet()
-            pendingDeleteIds.removeAll { it !in rawCloudIds }
+        // Read durable Room tombstones and pending upserts (survives full app restart!)
+        val persistedDeletes = localRepository.getPendingDeletesForOwner(effectiveOwnerId)
+        val pendingDeleteIds = persistedDeletes.map { it.id }.toSet()
+
+        // Remove tombstones already absent in cloud
+        for (tombstone in persistedDeletes) {
+            if (tombstone.id !in rawCloudIds) {
+                localRepository.hardDeleteCustomForOwner(effectiveOwnerId, tombstone.id)
+            }
         }
 
-        if (!hasCompletedInitialPush) {
-            localRepository.upsertCloudCustomSignatures(effectiveCloudSignatures)
-            val localOnly = localRepository.getLocalCustomSignatures()
-                .filter { it.id !in cloudIds && it.id !in pendingDeletesSnapshot }
+        val effectiveCloudSignatures = scopedCloud.filter { it.id !in pendingDeleteIds }
+        val effectiveCloudIds = effectiveCloudSignatures.map { it.id }.toSet()
 
-            if (localOnly.isNotEmpty()) {
-                synchronized(pendingLock) {
-                    pendingUploadIds.addAll(localOnly.map { it.id })
-                }
+        if (!hasCompletedInitialPush) {
+            val localCustom = localRepository.getLocalCustomSignaturesForOwner(effectiveOwnerId)
+            val pendingUpsertIds = localCustom
+                .filter { it.syncState == SyncStatus.PENDING_UPSERT }
+                .map { it.id }
+                .toSet()
+
+            // Upsert cloud signatures that don't collide with newer pending local upserts or tombstones
+            val cloudToUpsert = effectiveCloudSignatures.filter { it.id !in pendingUpsertIds }
+            localRepository.upsertCloudCustomSignatures(cloudToUpsert, ownerUserId = effectiveOwnerId)
+
+            // Upload local-only entries for THIS user (never another user's entries!) + any persisted pending upserts
+            val toUpload = localCustom.filter {
+                it.id !in pendingDeleteIds && (it.id !in effectiveCloudIds || it.syncState == SyncStatus.PENDING_UPSERT)
             }
 
             var anyUploadFailed = false
             var lastFailureMessage = ""
-            for (localSig in localOnly) {
-                val res = cloudPort?.upsertCustomSignature(localSig)
-                if (res != null && res.isFailure) {
+            for (localSig in toUpload) {
+                localRepository.addCustomSignature(
+                    signature = localSig,
+                    ownerUserId = effectiveOwnerId,
+                    syncState = SyncStatus.PENDING_UPSERT,
+                    nowEpochMs = clock.wallTimeMs()
+                )
+                val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+                    cloudPort?.upsertCustomSignature(localSig)
+                }
+                if (res != null && res.isSuccess) {
+                    localRepository.markCustomSynced(effectiveOwnerId, localSig.id, clock.wallTimeMs())
+                } else {
                     anyUploadFailed = true
-                    lastFailureMessage = res.exceptionOrNull()?.localizedMessage ?: "Pending cloud retry"
+                    lastFailureMessage = res?.exceptionOrNull()?.localizedMessage ?: "Pending cloud retry"
+                }
+            }
+
+            // Also attempt to flush any persisted tombstones from prior session
+            val remainingDeletes = localRepository.getPendingDeletesForOwner(effectiveOwnerId)
+            for (tombstone in remainingDeletes) {
+                val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+                    cloudPort?.deleteCustomSignature(tombstone.id)
+                }
+                if (res != null && res.isSuccess) {
+                    localRepository.hardDeleteCustomForOwner(effectiveOwnerId, tombstone.id)
+                } else {
+                    anyUploadFailed = true
+                    lastFailureMessage = res?.exceptionOrNull()?.localizedMessage ?: "Pending cloud delete retry"
                 }
             }
 
             hasCompletedInitialPush = true
-            _syncState.value = if (anyUploadFailed) {
+            val remainingPending = currentPendingCount()
+            _syncState.value = if (anyUploadFailed || remainingPending > 0) {
                 SignatureCloudSyncState.Offline(
-                    reason = lastFailureMessage,
-                    pendingCount = currentPendingCount()
+                    reason = lastFailureMessage.ifBlank { "Pending offline changes" },
+                    pendingCount = remainingPending
                 )
             } else {
-                SignatureCloudSyncState.Synced(
-                    syncedCustomCount = (cloudIds + localOnly.map { it.id }).size
-                )
+                val visibleCount = localRepository.getLocalCustomSignaturesForOwner(effectiveOwnerId).size
+                SignatureCloudSyncState.Synced(syncedCustomCount = visibleCount)
             }
         } else {
-            val preserveIds = synchronized(pendingLock) { pendingUploadIds.toSet() }
-            localRepository.reconcileCloudCustomSignatures(
-                cloudSignatures = effectiveCloudSignatures,
-                preserveIds = preserveIds
+            // Atomic @Transaction reconciliation in Room
+            localRepository.reconcileCloudCustomSignaturesForOwner(
+                ownerUserId = effectiveOwnerId,
+                cloudSignatures = effectiveCloudSignatures
             )
             val remainingPending = currentPendingCount()
             _syncState.value = if (remainingPending > 0) {
@@ -219,11 +298,11 @@ class SignatureSyncCoordinator(
     }
 
     /**
-     * One-tap retry action: flushes any queued offline custom signature uploads and deletions to
-     * Firestore and restarts the real-time cloud observer if it previously terminated on error.
+     * One-tap retry action: flushes persisted Room `PENDING_DELETE` tombstones and `PENDING_UPSERT`
+     * rows to Firestore and restarts the real-time cloud observer if it previously stopped.
      */
     suspend fun retryPendingCloudUploads(): Result<Int> {
-        if (cloudPort == null || currentUserId.isBlank()) {
+        if (!isCloudAccount || cloudPort == null) {
             _syncState.value = SignatureCloudSyncState.LocalOnly
             return Result.success(0)
         }
@@ -234,60 +313,61 @@ class SignatureSyncCoordinator(
         return try {
             _syncState.value = SignatureCloudSyncState.Syncing
 
-            val localCustomMap = localRepository.getLocalCustomSignatures().associateBy { it.id }
-            val uploadsToRetry = synchronized(pendingLock) { pendingUploadIds.toSet() }
-            val deletesToRetry = synchronized(pendingLock) { pendingDeleteIds.toSet() }
+            val deletesToRetry = localRepository.getPendingDeletesForOwner(effectiveOwnerId)
+            val uploadsToRetry = localRepository.getPendingUpsertsForOwner(effectiveOwnerId)
 
             var flushedCount = 0
             var lastError: Throwable? = null
 
             // 1. Flush pending deletions first
-            for (deleteId in deletesToRetry) {
-                val res = cloudPort.deleteCustomSignature(deleteId)
+            for (tombstone in deletesToRetry) {
+                val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+                    cloudPort.deleteCustomSignature(tombstone.id)
+                } ?: Result.failure(IllegalStateException("Cloud delete timed out"))
                 if (res.isSuccess) {
-                    synchronized(pendingLock) { pendingDeleteIds.remove(deleteId) }
+                    localRepository.hardDeleteCustomForOwner(effectiveOwnerId, tombstone.id)
                     flushedCount += 1
                 } else {
                     lastError = res.exceptionOrNull()
                 }
             }
 
-            // 2. Flush pending uploads (remove stale IDs if no longer present in Room)
-            for (uploadId in uploadsToRetry) {
-                val entity = localCustomMap[uploadId]
-                if (entity == null) {
-                    synchronized(pendingLock) { pendingUploadIds.remove(uploadId) }
-                    continue
-                }
-                val res = cloudPort.upsertCustomSignature(entity)
+            // 2. Flush pending uploads
+            for (entity in uploadsToRetry) {
+                val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+                    cloudPort.upsertCustomSignature(entity)
+                } ?: Result.failure(IllegalStateException("Cloud upload timed out"))
                 if (res.isSuccess) {
-                    synchronized(pendingLock) { pendingUploadIds.remove(uploadId) }
+                    localRepository.markCustomSynced(effectiveOwnerId, entity.id, clock.wallTimeMs())
                     flushedCount += 1
                 } else {
                     lastError = res.exceptionOrNull()
                 }
-            }
-
-            // 3. Restart the live cloud observer if it stopped after an earlier network error
-            val scope = activeScope
-            if (scope != null && observerJob?.isActive != true) {
-                startCloudObserver(scope)
             }
 
             val err = lastError
-            if (err != null) {
-                val msg = err.localizedMessage ?: "Cloud retry failed"
+            val remainingPending = currentPendingCount()
+            val result = if (err != null || remainingPending > 0) {
+                val msg = err?.localizedMessage ?: "Cloud retry failed"
                 logWarn("Retry sync incomplete: $msg")
                 _syncState.value = SignatureCloudSyncState.Offline(
                     reason = msg,
-                    pendingCount = currentPendingCount()
+                    pendingCount = remainingPending
                 )
-                Result.failure(err)
+                Result.failure(err ?: IllegalStateException(msg))
             } else {
-                val finalLocalCount = localRepository.getLocalCustomSignatures().size
+                val finalLocalCount = localRepository.getLocalCustomSignaturesForOwner(effectiveOwnerId).size
                 _syncState.value = SignatureCloudSyncState.Synced(syncedCustomCount = finalLocalCount)
                 Result.success(flushedCount)
             }
+
+            // 3. Restart the live cloud observer silently if it stopped after an earlier network error
+            val scope = activeScope
+            if (scope != null && observerJob?.isActive != true) {
+                startCloudObserver(scope, showSyncingState = false)
+            }
+
+            result
         } finally {
             isRetrying.set(false)
         }
@@ -298,13 +378,23 @@ class SignatureSyncCoordinator(
         isActive: Boolean,
         isCustomEntry: Boolean
     ) {
-        localRepository.setSignatureActive(id, isActive)
-        if (isCustomEntry && cloudPort != null && currentUserId.isNotBlank()) {
-            val res = cloudPort.updateCustomSignatureActiveState(id, isActive)
-            if (res.isFailure) {
-                synchronized(pendingLock) { pendingUploadIds.add(id) }
+        val nowMs = clock.wallTimeMs()
+        localRepository.setSignatureActiveForOwner(
+            ownerUserId = effectiveOwnerId,
+            id = id,
+            isActive = isActive,
+            nowEpochMs = nowMs,
+            markPendingUpsert = isCustomEntry && isCloudAccount
+        )
+        if (isCustomEntry && isCloudAccount && cloudPort != null) {
+            val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+                cloudPort.updateCustomSignatureActiveState(id, isActive)
+            }
+            if (res != null && res.isSuccess) {
+                localRepository.markCustomSynced(effectiveOwnerId, id, clock.wallTimeMs())
+            } else {
                 _syncState.value = SignatureCloudSyncState.Offline(
-                    reason = res.exceptionOrNull()?.localizedMessage ?: "Sync deferred",
+                    reason = res?.exceptionOrNull()?.localizedMessage ?: "Sync deferred",
                     pendingCount = currentPendingCount()
                 )
             }
@@ -316,14 +406,24 @@ class SignatureSyncCoordinator(
         isActive: Boolean,
         customEntriesInCategory: List<DeviceSignatureEntity>
     ) {
-        localRepository.setCategoryActive(category, isActive)
-        if (cloudPort != null && currentUserId.isNotBlank()) {
+        val nowMs = clock.wallTimeMs()
+        localRepository.setCategoryActiveForOwner(
+            ownerUserId = effectiveOwnerId,
+            category = category,
+            isActive = isActive,
+            nowEpochMs = nowMs,
+            markPendingUpsert = isCloudAccount
+        )
+        if (isCloudAccount && cloudPort != null) {
             var anyFailed = false
             for (sig in customEntriesInCategory) {
-                val res = cloudPort.updateCustomSignatureActiveState(sig.id, isActive)
-                if (res.isFailure) {
+                val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+                    cloudPort.updateCustomSignatureActiveState(sig.id, isActive)
+                }
+                if (res != null && res.isSuccess) {
+                    localRepository.markCustomSynced(effectiveOwnerId, sig.id, clock.wallTimeMs())
+                } else {
                     anyFailed = true
-                    synchronized(pendingLock) { pendingUploadIds.add(sig.id) }
                 }
             }
             if (anyFailed) {
@@ -335,49 +435,63 @@ class SignatureSyncCoordinator(
         }
     }
 
-    suspend fun saveCustomSignature(signature: DeviceSignatureEntity) {
-        val customEntry = signature.copy(isCustomUserEntry = true)
-        synchronized(pendingLock) {
-            pendingDeleteIds.remove(customEntry.id)
-            pendingUploadIds.add(customEntry.id)
-        }
-        localRepository.addCustomSignature(customEntry)
+    suspend fun saveCustomSignature(signature: DeviceSignatureEntity): DeviceSignatureEntity {
+        val initialSync = if (isCloudAccount) SyncStatus.PENDING_UPSERT else SyncStatus.SYNCED
+        val saved = localRepository.addCustomSignature(
+            signature = signature,
+            ownerUserId = effectiveOwnerId,
+            syncState = initialSync,
+            nowEpochMs = clock.wallTimeMs()
+        )
 
-        if (cloudPort == null || currentUserId.isBlank()) {
-            synchronized(pendingLock) { pendingUploadIds.remove(customEntry.id) }
-            return
+        if (!isCloudAccount || cloudPort == null) {
+            _syncState.value = SignatureCloudSyncState.LocalOnly
+            return saved
         }
 
-        val res = cloudPort.upsertCustomSignature(customEntry)
-        if (res.isFailure) {
-            val msg = res.exceptionOrNull()?.localizedMessage ?: "Cloud upload deferred"
-            logWarn("Cloud sync deferred for ${customEntry.name}: $msg")
+        val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+            cloudPort.upsertCustomSignature(saved)
+        }
+        if (res != null && res.isSuccess) {
+            localRepository.markCustomSynced(effectiveOwnerId, saved.id, clock.wallTimeMs())
+        } else {
+            val msg = res?.exceptionOrNull()?.localizedMessage ?: "Cloud upload deferred"
+            logWarn("Cloud sync deferred for ${saved.name}: $msg")
             _syncState.value = SignatureCloudSyncState.Offline(
                 reason = msg,
                 pendingCount = currentPendingCount()
             )
         }
+        return saved
     }
 
     suspend fun deleteCustomSignature(id: String) {
-        synchronized(pendingLock) {
-            pendingUploadIds.remove(id)
+        if (!isCloudAccount || cloudPort == null) {
+            localRepository.hardDeleteCustomForOwner(effectiveOwnerId, id)
+            _syncState.value = SignatureCloudSyncState.LocalOnly
+            return
         }
-        localRepository.deleteCustomSignature(id)
-        if (cloudPort != null && currentUserId.isNotBlank()) {
-            val res = cloudPort.deleteCustomSignature(id)
-            if (res.isFailure) {
-                synchronized(pendingLock) { pendingDeleteIds.add(id) }
-                _syncState.value = SignatureCloudSyncState.Offline(
-                    reason = res.exceptionOrNull()?.localizedMessage ?: "Cloud delete deferred",
-                    pendingCount = currentPendingCount()
-                )
-            }
+
+        // Persist tombstone in Room FIRST so deletion survives process restart
+        localRepository.markCustomPendingDelete(effectiveOwnerId, id, clock.wallTimeMs())
+
+        val res = withTimeoutOrNull(cloudWriteTimeoutMs) {
+            cloudPort.deleteCustomSignature(id)
+        }
+        if (res != null && res.isSuccess) {
+            localRepository.hardDeleteCustomForOwner(effectiveOwnerId, id)
+        } else {
+            _syncState.value = SignatureCloudSyncState.Offline(
+                reason = res?.exceptionOrNull()?.localizedMessage ?: "Cloud delete deferred",
+                pendingCount = currentPendingCount()
+            )
         }
     }
 
-    private fun currentPendingCount(): Int = synchronized(pendingLock) {
-        pendingUploadIds.size + pendingDeleteIds.size
+    private suspend fun currentPendingCount(): Int {
+        val upserts = localRepository.getPendingUpsertsForOwner(effectiveOwnerId).size
+        val deletes = localRepository.getPendingDeletesForOwner(effectiveOwnerId).size
+        return upserts + deletes
     }
 
     private fun logWarn(message: String) {
@@ -390,5 +504,153 @@ class SignatureSyncCoordinator(
 
     private companion object {
         const val TAG = "SignatureSyncCoord"
+    }
+}
+
+/**
+ * Multi-tenant [DeviceSignatureStore] implementation backed by Room v2 and per-user
+ * [SignatureSyncCoordinator] lifecycle management.
+ */
+class OfflineFirstDeviceSignatureStore(
+    private val localRepository: DeviceSignatureRepository,
+    private val cloudPortProvider: (ownerUserId: String) -> CustomSignatureCloudSyncPort? = { null },
+    private val networkReconnectSource: NetworkReconnectSource? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val clock: MonotonicClock = SystemMonotonicClock
+) : DeviceSignatureStore {
+
+    private val _syncState = MutableStateFlow<SignatureSyncUiState>(SignatureCloudSyncState.LocalOnly)
+    override val syncState: StateFlow<SignatureSyncUiState> = _syncState.asStateFlow()
+
+    private val lock = Any()
+    private var activeOwnerId: String? = null
+    private var activeCoordinator: SignatureSyncCoordinator? = null
+    private var syncStateForwardJob: Job? = null
+
+    fun attachSession(ownerUserId: String, scope: CoroutineScope) {
+        detachSession()
+        val coordinator = SignatureSyncCoordinator(
+            localRepository = localRepository,
+            cloudPort = if (ownerUserId == SessionState.LOCAL_GUEST_OWNER_ID) null else cloudPortProvider(ownerUserId),
+            currentUserId = ownerUserId,
+            networkReconnectSource = networkReconnectSource,
+            ioDispatcher = ioDispatcher,
+            clock = clock
+        )
+        synchronized(lock) {
+            activeOwnerId = ownerUserId
+            activeCoordinator = coordinator
+        }
+        coordinator.start(scope)
+        syncStateForwardJob = scope.launch(ioDispatcher) {
+            coordinator.syncState.collect { state -> _syncState.value = state }
+        }
+    }
+
+    fun detachSession() {
+        syncStateForwardJob?.cancel()
+        syncStateForwardJob = null
+        synchronized(lock) {
+            activeCoordinator?.stop()
+            activeCoordinator = null
+            activeOwnerId = null
+        }
+        _syncState.value = SignatureCloudSyncState.LocalOnly
+    }
+
+    private fun coordinatorFor(ownerUserId: String): SignatureSyncCoordinator {
+        synchronized(lock) {
+            if (activeOwnerId == ownerUserId && activeCoordinator != null) {
+                return activeCoordinator!!
+            }
+        }
+        return SignatureSyncCoordinator(
+            localRepository = localRepository,
+            cloudPort = if (ownerUserId == SessionState.LOCAL_GUEST_OWNER_ID) null else cloudPortProvider(ownerUserId),
+            currentUserId = ownerUserId,
+            networkReconnectSource = networkReconnectSource,
+            ioDispatcher = ioDispatcher,
+            clock = clock
+        )
+    }
+
+    override fun observeAll(ownerUserId: String): Flow<List<DeviceSignatureEntity>> =
+        localRepository.observeAllForOwner(ownerUserId)
+
+    override fun observeActive(ownerUserId: String): Flow<List<DeviceSignatureEntity>> =
+        localRepository.observeActiveForOwner(ownerUserId)
+
+    override suspend fun seedBuiltInCatalogIfNeeded() = withContext(ioDispatcher) {
+        localRepository.ensureSeeded()
+    }
+
+    override suspend fun upsertCustom(
+        ownerUserId: String,
+        entity: DeviceSignatureEntity
+    ): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            coordinatorFor(ownerUserId).saveCustomSignature(entity)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun toggleActive(
+        ownerUserId: String,
+        signatureId: String,
+        isActive: Boolean
+    ): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            val existing = localRepository.getByIdForOwner(signatureId, ownerUserId)
+            val isCustom = existing?.isCustomUserEntry == true
+            coordinatorFor(ownerUserId).toggleSignatureActive(signatureId, isActive, isCustom)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun bulkSetCategoryActive(
+        ownerUserId: String,
+        category: DeviceSignatureCategory,
+        isActive: Boolean
+    ): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            val customInCat = localRepository.getLocalCustomSignaturesForOwner(ownerUserId)
+                .filter { it.category.equals(category.code, ignoreCase = true) }
+            coordinatorFor(ownerUserId).setCategoryActive(category.code, isActive, customInCat)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun deleteCustom(
+        ownerUserId: String,
+        signatureId: String
+    ): Result<Unit> = withContext(ioDispatcher) {
+        try {
+            coordinatorFor(ownerUserId).deleteCustomSignature(signatureId)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun retrySync(ownerUserId: String) {
+        withContext(ioDispatcher) {
+            val coord = coordinatorFor(ownerUserId)
+            coord.retryPendingCloudUploads()
+            _syncState.value = coord.syncState.value
+        }
     }
 }

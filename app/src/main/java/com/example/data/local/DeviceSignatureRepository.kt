@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import com.example.data.auth.SessionState
 import kotlinx.coroutines.flow.Flow
 
 class DeviceSignatureRepository(
@@ -8,37 +9,123 @@ class DeviceSignatureRepository(
     val allSignatures: Flow<List<DeviceSignatureEntity>> = dao.observeAllSignatures()
     val activeSignatures: Flow<List<DeviceSignatureEntity>> = dao.observeActiveSignatures()
 
+    fun observeAllForOwner(ownerUserId: String): Flow<List<DeviceSignatureEntity>> =
+        dao.observeAllForOwner(ownerUserId)
+
+    fun observeActiveForOwner(ownerUserId: String): Flow<List<DeviceSignatureEntity>> =
+        dao.observeActiveForOwner(ownerUserId)
+
     /**
-     * Idempotently pre-populates the bundled 28-device visual & sensor signature catalog into Room
-     * without overwriting any user toggles or custom signatures.
+     * Idempotently pre-populates the deduplicated 32-device visual & sensor signature catalog into
+     * Room without overwriting any user toggles or custom signatures, and removes the superseded
+     * legacy duplicate `elec_indoor_security_cam` row if present from v1 installs.
      */
     suspend fun ensureSeeded() {
-        dao.insertAllIgnoreExisting(DeviceSignatureCatalog.defaultSignatures)
+        dao.deleteLegacyBuiltInById(LEGACY_DUPLICATE_ID)
+        dao.insertAllIgnoreExisting(
+            DeviceSignatureCatalog.defaultSignatures.map {
+                it.copy(
+                    isCustomUserEntry = false,
+                    ownerUserId = DeviceSignatureEntity.BUILT_IN_OWNER_ID,
+                    syncState = SyncStatus.SYNCED
+                )
+            }
+        )
     }
 
     suspend fun setSignatureActive(id: String, isActive: Boolean) {
         dao.updateActiveState(id, isActive)
     }
 
+    suspend fun setSignatureActiveForOwner(
+        ownerUserId: String,
+        id: String,
+        isActive: Boolean,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        markPendingUpsert: Boolean = false
+    ) {
+        dao.updateActiveStateForOwner(
+            id = id,
+            ownerUserId = ownerUserId,
+            isActive = isActive,
+            updatedAtEpochMs = nowEpochMs,
+            markPendingUpsert = markPendingUpsert
+        )
+    }
+
     suspend fun setCategoryActive(category: String, isActive: Boolean) {
         dao.updateCategoryActiveState(category, isActive)
     }
 
-    suspend fun addCustomSignature(signature: DeviceSignatureEntity) {
-        dao.upsertSignature(signature.copy(isCustomUserEntry = true))
+    suspend fun setCategoryActiveForOwner(
+        ownerUserId: String,
+        category: String,
+        isActive: Boolean,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        markPendingUpsert: Boolean = false
+    ) {
+        dao.updateCategoryActiveStateForOwner(
+            category = category,
+            ownerUserId = ownerUserId,
+            isActive = isActive,
+            updatedAtEpochMs = nowEpochMs,
+            markPendingUpsert = markPendingUpsert
+        )
     }
 
-    suspend fun upsertCloudCustomSignatures(signatures: List<DeviceSignatureEntity>) {
+    suspend fun addCustomSignature(
+        signature: DeviceSignatureEntity,
+        ownerUserId: String = signature.ownerUserId.ifBlank { SessionState.LOCAL_GUEST_OWNER_ID },
+        syncState: String = SyncStatus.SYNCED,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): DeviceSignatureEntity {
+        val canonicalId = SignatureIdNormalizer.canonicalId(signature.id, prefix = "custom")
+        val normalized = signature.copy(
+            id = canonicalId,
+            isCustomUserEntry = true,
+            ownerUserId = ownerUserId,
+            syncState = syncState,
+            updatedAtEpochMs = if (signature.updatedAtEpochMs > 0L) signature.updatedAtEpochMs else nowEpochMs
+        )
+        dao.upsertSignature(normalized)
+        return normalized
+    }
+
+    suspend fun upsertCloudCustomSignatures(
+        signatures: List<DeviceSignatureEntity>,
+        ownerUserId: String = SessionState.LOCAL_GUEST_OWNER_ID
+    ) {
         if (signatures.isNotEmpty()) {
-            dao.upsertSignatures(signatures.map { it.copy(isCustomUserEntry = true) })
+            dao.upsertSignatures(
+                signatures.map {
+                    it.copy(
+                        id = SignatureIdNormalizer.canonicalId(it.id, prefix = "custom"),
+                        isCustomUserEntry = true,
+                        ownerUserId = ownerUserId,
+                        syncState = SyncStatus.SYNCED
+                    )
+                }
+            )
         }
     }
 
     /**
-     * Reconciles the local Room custom signature cache with an authoritative cloud snapshot.
-     * Upserts all [cloudSignatures] and prunes any custom local entries missing from the union of
-     * [cloudSignatures] and [preserveIds] (e.g., offline-created entries still pending upload).
+     * Atomically reconciles local custom signatures for [ownerUserId] with an authoritative cloud
+     * snapshot inside a single Room `@Transaction`, preserving offline `PENDING_UPSERT` items and
+     * honoring `PENDING_DELETE` tombstones across restarts.
      */
+    suspend fun reconcileCloudCustomSignaturesForOwner(
+        ownerUserId: String,
+        cloudSignatures: List<DeviceSignatureEntity>,
+        additionalPreserveIds: Set<String> = emptySet()
+    ) {
+        dao.reconcileCloudCustomSignaturesForOwner(
+            ownerUserId = ownerUserId,
+            cloudSignatures = cloudSignatures,
+            additionalPreserveIds = additionalPreserveIds
+        )
+    }
+
     suspend fun reconcileCloudCustomSignatures(
         cloudSignatures: List<DeviceSignatureEntity>,
         preserveIds: Set<String> = emptySet()
@@ -56,6 +143,38 @@ class DeviceSignatureRepository(
 
     suspend fun getLocalCustomSignatures(): List<DeviceSignatureEntity> =
         dao.getCustomSignaturesOnce()
+
+    suspend fun getLocalCustomSignaturesForOwner(ownerUserId: String): List<DeviceSignatureEntity> =
+        dao.getCustomForOwnerOnce(ownerUserId)
+
+    suspend fun getPendingUpsertsForOwner(ownerUserId: String): List<DeviceSignatureEntity> =
+        dao.getPendingUpsertsForOwner(ownerUserId)
+
+    suspend fun getPendingDeletesForOwner(ownerUserId: String): List<DeviceSignatureEntity> =
+        dao.getPendingDeletesForOwner(ownerUserId)
+
+    suspend fun getByIdForOwner(id: String, ownerUserId: String): DeviceSignatureEntity? =
+        dao.getByIdForOwner(id, ownerUserId)
+
+    suspend fun markCustomPendingDelete(
+        ownerUserId: String,
+        id: String,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ) {
+        dao.markCustomPendingDelete(id, ownerUserId, nowEpochMs)
+    }
+
+    suspend fun markCustomSynced(
+        ownerUserId: String,
+        id: String,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ) {
+        dao.markCustomSynced(id, ownerUserId, nowEpochMs)
+    }
+
+    suspend fun hardDeleteCustomForOwner(ownerUserId: String, id: String) {
+        dao.hardDeleteCustomForOwner(id, ownerUserId)
+    }
 
     suspend fun deleteCustomSignature(id: String) {
         dao.deleteCustomSignature(id)
@@ -91,5 +210,9 @@ class DeviceSignatureRepository(
                 }.joinToString(",")
                 "- [${sig.id}] ${sig.name} (${sig.category}): ${sig.cameraAppearance.take(125)} [Cues:$flags]"
             }
+    }
+
+    private companion object {
+        const val LEGACY_DUPLICATE_ID = "elec_indoor_security_cam"
     }
 }
