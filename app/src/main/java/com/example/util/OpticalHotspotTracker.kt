@@ -5,8 +5,9 @@ import kotlin.math.hypot
 
 /**
  * Pure-Kotlin, lock-isolated tracker for optical camera anomalies (IR emitters, retro-reflective
- * lens glint, and electronic hotspots). Performs spatial clustering, exponential moving-average
- * coordinate smoothing, sensitivity-adaptive frame persistence filtering, and alert cooldown gating.
+ * lens glint, and differential torch-strobe locks). Performs spatial clustering, exponential
+ * moving-average coordinate smoothing, sensitivity-adaptive frame persistence filtering,
+ * strobe-aware expiry (`>= 1200 ms`), and calibrated alert cooldown gating.
  */
 class OpticalHotspotTracker(
     private val maxTrackedCandidates: Int = 6,
@@ -15,7 +16,10 @@ class OpticalHotspotTracker(
     private val trackExpiryMs: Long = 260L,
     private val confirmedFreshnessMs: Long = 180L,
     private val alertCooldownMs: Long = 3_000L,
-    private val alertIntensityThreshold: Float = 0.96f
+    private val alertIntensityThreshold: Float = 0.96f,
+    private val strobeTrackExpiryMs: Long = STROBE_TRACK_EXPIRY_MS,
+    private val strobeConfirmedFreshnessMs: Long = STROBE_CONFIRMED_FRESHNESS_MS,
+    private val strobeAlertIntensityThreshold: Float = STROBE_ALERT_INTENSITY_THRESHOLD
 ) {
     data class HotspotFrameResult(
         val confirmedPoints: List<OpticalAnomalyPoint>,
@@ -39,23 +43,35 @@ class OpticalHotspotTracker(
     private var lastAlertUptimeMs: Long = 0L
 
     /**
-     * Ingests a single CameraX analyzer frame of candidate [points] at [nowUptimeMs] using the
-     * active [sensitivity] (`0.0f..1.0f`) and returns temporally confirmed hotspots plus whether
-     * an audio/haptic alert should fire.
+     * Ingests a single analyzer frame of candidate [points] at [nowUptimeMs] using the active
+     * [sensitivity] (`0.0f..1.0f`) and returns temporally confirmed hotspots plus whether an
+     * audio/haptic alert should fire.
+     *
+     * When [isStrobeMode] is `true`, uses strobe-aware persistence (`>= 1200 ms`) so intermittent
+     * OFF/ON strobe pairs do not drop between pulses and applies the calibrated strobe alert
+     * threshold ([strobeAlertIntensityThreshold]).
      */
     fun processFrame(
         points: List<OpticalAnomalyPoint>,
         sensitivity: Float,
-        nowUptimeMs: Long
+        nowUptimeMs: Long,
+        isStrobeMode: Boolean = false
     ): HotspotFrameResult = synchronized(lock) {
-        // If sensitivity is at minimum (<= 0.05f), immediately suppress and clear all tracks
         if (sensitivity <= 0.05f) {
             tracks.clear()
             return HotspotFrameResult(confirmedPoints = emptyList(), shouldTriggerAlert = false)
         }
 
-        // Prune tracks that have not been re-observed within trackExpiryMs
-        tracks.removeAll { nowUptimeMs - it.lastSeenUptimeMs > trackExpiryMs }
+        val effectiveExpiryMs = if (isStrobeMode) maxOf(trackExpiryMs, strobeTrackExpiryMs) else trackExpiryMs
+        val effectiveFreshnessMs = if (isStrobeMode) maxOf(confirmedFreshnessMs, strobeConfirmedFreshnessMs) else confirmedFreshnessMs
+        val effectiveAlertThreshold = if (isStrobeMode) {
+            minOf(alertIntensityThreshold, strobeAlertIntensityThreshold)
+        } else {
+            alertIntensityThreshold
+        }
+
+        // Prune tracks that have not been re-observed within effectiveExpiryMs
+        tracks.removeAll { nowUptimeMs - it.lastSeenUptimeMs > effectiveExpiryMs }
 
         for (candidate in points) {
             val match = tracks.minByOrNull {
@@ -90,17 +106,25 @@ class OpticalHotspotTracker(
             }
         }
 
-        // Higher consecutive-frame threshold at lower sensitivity suppresses single-frame noise
-        val requiredFrames = when {
-            sensitivity <= 0.35f -> 4
-            sensitivity <= 0.70f -> 3
-            else -> 2
+        // Higher consecutive-frame threshold at lower sensitivity suppresses single-frame noise;
+        // in strobe mode each candidate is already a differential OFF/ON pair.
+        val requiredFrames = if (isStrobeMode) {
+            when {
+                sensitivity <= 0.35f -> 2
+                else -> 1
+            }
+        } else {
+            when {
+                sensitivity <= 0.35f -> 4
+                sensitivity <= 0.70f -> 3
+                else -> 2
+            }
         }
 
         val confirmedPoints = tracks
             .filter {
                 it.consecutiveFrames >= requiredFrames &&
-                    nowUptimeMs - it.lastSeenUptimeMs <= confirmedFreshnessMs
+                    nowUptimeMs - it.lastSeenUptimeMs <= effectiveFreshnessMs
             }
             .sortedByDescending { it.intensity }
             .take(maxConfirmedOutputs)
@@ -116,7 +140,7 @@ class OpticalHotspotTracker(
                 )
             }
 
-        val shouldAlert = confirmedPoints.any { it.intensity >= alertIntensityThreshold } &&
+        val shouldAlert = confirmedPoints.any { it.intensity >= effectiveAlertThreshold } &&
             (lastAlertUptimeMs == 0L || nowUptimeMs - lastAlertUptimeMs >= alertCooldownMs)
 
         if (shouldAlert) {
@@ -132,5 +156,11 @@ class OpticalHotspotTracker(
     fun clear() = synchronized(lock) {
         tracks.clear()
         lastAlertUptimeMs = 0L
+    }
+
+    companion object {
+        const val STROBE_TRACK_EXPIRY_MS = 1_400L
+        const val STROBE_CONFIRMED_FRESHNESS_MS = 1_300L
+        const val STROBE_ALERT_INTENSITY_THRESHOLD = 0.88f
     }
 }
