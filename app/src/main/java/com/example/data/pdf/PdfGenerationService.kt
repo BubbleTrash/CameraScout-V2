@@ -548,8 +548,8 @@ class PdfGenerationService(
     )
 
     private fun loadUnicodeFonts(): FontBundle {
-        val interRegular = loadEmbeddedFontOrNull(R.font.inter)
-        val monoFont = loadEmbeddedFontOrNull(R.font.jetbrains_mono)
+        val interRegular = loadEmbeddedFontOrNull(R.font.inter_regular)
+        val monoFont = loadEmbeddedFontOrNull(R.font.jetbrains_mono_regular)
         val fallbackRegular = PdfFontFactory.createFont(StandardFonts.HELVETICA)
         val fallbackBold = PdfFontFactory.createFont(StandardFonts.HELVETICA_BOLD)
         val fallbackMono = PdfFontFactory.createFont(StandardFonts.COURIER_BOLD)
