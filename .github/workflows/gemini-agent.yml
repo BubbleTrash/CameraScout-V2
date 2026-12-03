@@ -21,15 +21,23 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - name: Run Gemini CLI Agent
         uses: google-github-actions/run-gemini-cli@main
         env:
           GEMINI_API_KEY: ${{ secrets.DEFAULT_GEMENI_PROJECT }}
+          GEMINI_MODEL: 'gemini-4-neon'
         with:
-          gemini_model: 'gemini-2.5-pro'
+          gemini_model: 'gemini-4-neon'
           prompt: |
-            You are an autonomous coding agent. Read the user's request in the GitHub comment below, explore the repository, make the requested code changes, run tests if available, and commit your changes to a new branch or open a pull request.
-            
+            You are an autonomous coding agent working on CameraScout-V2.
+
+            1. First, read GEMINI.md in the repository root and inspect recent git commits to understand the project architecture, rules, and where previous work left off.
+            2. Execute the user's request from the GitHub comment below.
+            3. Run any available tests or build checks to verify your changes.
+            4. Before finishing, update the "Current Progress & State" section in GEMINI.md with a concise summary of what you completed, which files changed, and the recommended next steps.
+            5. Commit all code changes along with the updated GEMINI.md to a new branch and open a pull request.
+
             User request: ${{ github.event.comment.body }}
+
+       
             
