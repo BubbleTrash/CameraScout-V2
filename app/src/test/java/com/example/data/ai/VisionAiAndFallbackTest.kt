@@ -271,4 +271,37 @@ class VisionAiAndFallbackTest {
         assertFalse(safety.answerText.contains("San Francisco", ignoreCase = true))
         assertTrue(safety.answerText.contains("Austin, TX"))
     }
+
+    @Test
+    fun offlineFallbackDropsUncorroboratedPassiveSpecularGlintsWithoutHallucinatingDomeCctv() = runTest {
+        val fallback = OnDeviceVisionFallback()
+        val passiveGlint = OpticalAnomalyPoint(
+            normalizedX = 0.78f,
+            normalizedY = 0.62f,
+            intensity = 0.90f,
+            isSpecularGlint = true,
+            signatureKind = "CAMERA_GLINT",
+            label = "Lens Glint",
+            estimatedRangeMeters = 0f
+        )
+
+        // Uncorroborated passive specular highlights (e.g. glossy gym kettlebells under ceiling lights)
+        // with baseline magnetics and zero suspicious RF MUST NOT fabricate Dome/Turret CCTV targets.
+        val result = fallback.analyze(
+            roomLocation = "Master Suite",
+            telemetryContext = VisionTelemetryContext(
+                opticalHotspots = listOf(passiveGlint),
+                currentMagneticUt = 46f,
+                magneticDeltaUt = 1.5f,
+                acRippleRmsUt = 0.2f,
+                wirelessSignals = emptyList()
+            ),
+            activeSignatures = DeviceSignatureCatalog.defaultSignatures,
+            nowUptimeMs = 8_000L
+        )
+        assertTrue(
+            "Uncorroborated passive specular glint must yield 0 offline detections (got ${result.devices})",
+            result.devices.isEmpty()
+        )
+    }
 }

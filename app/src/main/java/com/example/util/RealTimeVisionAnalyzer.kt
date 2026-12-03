@@ -368,6 +368,7 @@ object RealTimeVisionAnalyzer {
                 var outerMax = 0
                 var outerMin = 255
                 var outerChromaSum = 0
+                var outerMagentaCount = 0
                 for ((dx, dy) in dirOffsets) {
                     val ox = bestX + dx
                     val oy = bestY + dy
@@ -379,6 +380,9 @@ object RealTimeVisionAnalyzer {
                         val ou = (sampleU(ox, oy) - 128).coerceAtLeast(0)
                         val ov = (sampleV(ox, oy) - 128).coerceAtLeast(0)
                         outerChromaSum += ou + ov
+                        if (ou >= 5 && ov >= 7) {
+                            outerMagentaCount++
+                        }
                     }
                 }
                 val outerMean = outerSum / 8
@@ -425,9 +429,11 @@ object RealTimeVisionAnalyzer {
                         }
                     }
 
-                    // Require localized chroma contrast over the outer ring (rejects flat magenta posters!)
+                    // Require localized chroma contrast over a neutral outer ring (rejects flat magenta posters
+                    // AND glossy purple/magenta colored objects such as vinyl gym weights reflecting room lights).
                     val chromaContrast = bestHaloChroma - outerMeanChroma
-                    if ((centerIsMagenta || haloMagentaHits >= 2) && chromaContrast >= 10) {
+                    val neutralOuterSurface = outerMagentaCount <= 2 && outerMeanChroma <= 12
+                    if (neutralOuterSurface && (centerIsMagenta || haloMagentaHits >= 2) && chromaContrast >= 10) {
                         isNearIrMagenta = true
                         irChromaBoost = (chromaContrast / 2).coerceIn(6, 22)
                     }

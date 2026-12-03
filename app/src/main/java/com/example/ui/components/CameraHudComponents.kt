@@ -121,6 +121,7 @@ fun UnifiedCameraPreviewSurface(
     val currentGlintSens by rememberUpdatedState(glintThreshold)
     val currentZoom by rememberUpdatedState(cameraZoomRatio)
     val currentFront by rememberUpdatedState(useFrontCamera)
+    val currentTorch by rememberUpdatedState(flashlightTorchEnabled)
     val currentStrobe by rememberUpdatedState(strobeActive)
     val currentHotspotCb by rememberUpdatedState(onHotspotsSampled)
     val currentMotionCb by rememberUpdatedState(onMotionAnchorsSampled)
@@ -324,10 +325,18 @@ fun UnifiedCameraPreviewSurface(
                                         }
                                     }
                                 } else {
+                                    // Retro-reflective lens glint physics requires co-axial rear torch
+                                    // or differential strobe illumination; gate passive glints when torch is off
+                                    // to eliminate ambient ceiling-light reflections on glossy surfaces.
+                                    val effectivePassiveGlint = if (currentTorch && !currentFront) {
+                                        currentGlintSens
+                                    } else {
+                                        0f
+                                    }
                                     val points = RealTimeVisionAnalyzer.analyzeIrAndGlintPinpoints(
                                         proxy = proxy,
                                         irSensitivity = currentIrSens,
-                                        glintThreshold = currentGlintSens,
+                                        glintThreshold = effectivePassiveGlint,
                                         isReflectionMode = currentFilter == ScannerFilterMode.LENS_REFLECTION,
                                         useFrontCamera = currentFront,
                                         cameraZoomRatio = currentZoom,
@@ -514,15 +523,36 @@ fun TacticalScannerHudOverlay(
             }
         }
 
-        // DP-correct clickable target label chips positioned safely within viewport bounds
+        // DP-correct clickable target label chips with safe edge clamping & vertical de-overlapping
+        val edgePadPx = with(density) { 12.dp.toPx() }.roundToInt()
+        val maxChipWidthPx = with(density) { 184.dp.toPx() }.roundToInt()
+        val chipHeightPx = with(density) { 54.dp.toPx() }.roundToInt()
+        val chipGapPx = with(density) { 6.dp.toPx() }.roundToInt()
+        val maxX = (widthPx.roundToInt() - maxChipWidthPx - edgePadPx).coerceAtLeast(edgePadPx)
+        val maxY = (heightPx.roundToInt() - chipHeightPx - edgePadPx).coerceAtLeast(edgePadPx)
+
+        val placedChipRects = mutableListOf<Pair<IntRange, IntRange>>()
         liveObjects.forEachIndexed { index, dev ->
             val boxColor = semantic.colorForThreat(dev.threatLevel)
-            val maxChipWidthPx = with(density) { 184.dp.toPx() }
-            val maxChipHeightPx = with(density) { 56.dp.toPx() }
-            val desiredX = (dev.boxXMin * widthPx).roundToInt()
-                .coerceIn(8, (widthPx - maxChipWidthPx - 8f).roundToInt().coerceAtLeast(8))
-            val desiredY = (dev.boxYMin * heightPx - maxChipHeightPx * 0.85f).roundToInt()
-                .coerceIn(8, (heightPx - maxChipHeightPx - 8f).roundToInt().coerceAtLeast(8))
+            val desiredX = (dev.boxXMin * widthPx).roundToInt().coerceIn(edgePadPx, maxX)
+            var desiredY = (dev.boxYMin * heightPx - chipHeightPx * 0.85f).roundToInt().coerceIn(edgePadPx, maxY)
+
+            val xRange = desiredX..(desiredX + maxChipWidthPx)
+            repeat(liveObjects.size) {
+                val collider = placedChipRects.firstOrNull { (pxRange, pyRange) ->
+                    val xOverlap = xRange.first < pxRange.last && xRange.last > pxRange.first
+                    val yOverlap = desiredY < pyRange.last + chipGapPx &&
+                        (desiredY + chipHeightPx) > pyRange.first - chipGapPx
+                    xOverlap && yOverlap
+                } ?: return@repeat
+                val belowY = collider.second.last + chipGapPx
+                desiredY = if (belowY <= maxY) {
+                    belowY
+                } else {
+                    (collider.second.first - chipHeightPx - chipGapPx).coerceIn(edgePadPx, maxY)
+                }
+            }
+            placedChipRects.add(xRange to (desiredY..(desiredY + chipHeightPx)))
 
             Box(
                 modifier = Modifier

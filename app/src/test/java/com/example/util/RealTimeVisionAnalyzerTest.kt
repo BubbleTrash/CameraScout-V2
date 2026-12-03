@@ -193,4 +193,70 @@ class RealTimeVisionAnalyzerTest {
         assertEquals("NIGHT_COVERT must emit zero green glare", 0, g)
         assertEquals("NIGHT_COVERT must emit zero blue glare", 0, b)
     }
+
+    @Test
+    fun rejectsGlossyPurpleVinylReflectionWithZeroIrFalsePositives() {
+        val w = 160
+        val h = 120
+        val luma = ByteArray(w * h) { 125.toByte() }
+        val uPlane = ByteArray((w / 2) * (h / 2)) { 128.toByte() }
+        val vPlane = ByteArray((w / 2) * (h / 2)) { 128.toByte() }
+
+        // Draw a glossy purple/magenta vinyl kettlebell (radius 24px) with darker shadowed rim
+        // and a bright specular overhead-light reflection + saturated magenta edge at center (80, 60).
+        val cx = 80
+        val cy = 60
+        for (y in (cy - 24)..(cy + 24)) {
+            for (x in (cx - 24)..(cx + 24)) {
+                val distSq = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+                if (distSq <= 24 * 24) {
+                    val uvIdx = (y / 2) * (w / 2) + (x / 2)
+                    when {
+                        distSq <= 2 -> {
+                            luma[y * w + x] = 250.toByte()
+                            uPlane[uvIdx] = 148.toByte()
+                            vPlane[uvIdx] = 162.toByte()
+                        }
+                        distSq <= 16 -> {
+                            luma[y * w + x] = 195.toByte()
+                            uPlane[uvIdx] = 152.toByte()
+                            vPlane[uvIdx] = 168.toByte()
+                        }
+                        else -> {
+                            // Outer purple vinyl body (lower luma & chroma than specular halo, but still purple!)
+                            luma[y * w + x] = 68.toByte()
+                            uPlane[uvIdx] = 138.toByte()
+                            vPlane[uvIdx] = 145.toByte()
+                        }
+                    }
+                }
+            }
+        }
+
+        val frame = com.example.data.ai.OpticalFrame(
+            width = w,
+            height = h,
+            rotationDegrees = 0,
+            timestampNs = 5_000_000_000L,
+            torchActive = false,
+            yPlane = luma,
+            uPlane = uPlane,
+            vPlane = vPlane,
+            yRowStride = w,
+            uvRowStride = w / 2,
+            uvPixelStride = 1
+        )
+
+        val detections = RealTimeVisionAnalyzer.analyzeOpticalFrame(
+            frame = frame,
+            irSensitivity = 0.85f,
+            glintThreshold = 0.0f, // torch off -> passive glints gated off
+            isReflectionMode = false
+        )
+
+        assertTrue(
+            "Glossy purple vinyl reflection must NEVER trigger IR_SIGNAL false positives (got $detections)",
+            detections.none { it.signatureKind == "IR_SIGNAL" }
+        )
+    }
 }

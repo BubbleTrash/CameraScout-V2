@@ -49,11 +49,18 @@ class OnDeviceVisionFallback {
 
         val devices = mutableListOf<AiRecognizedDevice>()
 
-        // 1. Localized optical IR / specular lens glint locks corroborated with EM/RF + active catalog
+        // 1. Localized optical IR / strobe-verified or multi-sensor corroborated lens glint locks
         for (spot in telemetryContext.opticalHotspots.take(4)) {
             val isIr = spot.signatureKind == "IR_SIGNAL"
             val isGlint = spot.signatureKind == "CAMERA_GLINT" || spot.isSpecularGlint
             if (!isIr && !isGlint) continue
+
+            val isStrobeVerifiedGlint = isGlint && spot.label.contains("Strobe", ignoreCase = true)
+            val hasMultiModalCorroboration = magElevated || suspiciousRf.isNotEmpty()
+
+            // Drop uncorroborated passive ambient glints (e.g., glossy room objects reflecting ceiling
+            // lights when neither differential strobe nor EM/RF corroborates the pinpoint).
+            if (!isIr && !isStrobeVerifiedGlint && !hasMultiModalCorroboration) continue
 
             val halfSpan = 0.09f
             val xMin = (spot.normalizedX - halfSpan).coerceIn(0.02f, 0.82f)
@@ -64,13 +71,19 @@ class OnDeviceVisionFallback {
             val seedDevice = AiRecognizedDevice(
                 objectName = if (isIr) "Active Near-IR Emitter Lock" else "Retro-Reflective Lens Glint",
                 concealmentHost = roomLocation,
-                threatLevel = if (isIr && (magElevated || suspiciousRf.isNotEmpty())) "CRITICAL" else "HIGH",
+                threatLevel = if (isIr && hasMultiModalCorroboration) "CRITICAL" else "HIGH",
                 confidence = ((spot.intensity * 78f).roundToInt() +
                     (if (magElevated) 8 else 0) +
                     (if (suspiciousRf.isNotEmpty()) 7 else 0)).coerceIn(62, 95),
                 explanation = buildString {
                     append("Offline corroborated local detection: ")
-                    append(if (isIr) "850/940nm Near-IR pinpoint" else "retro-reflective optical lens glint")
+                    append(
+                        when {
+                            isIr -> "850/940nm Near-IR pinpoint"
+                            isStrobeVerifiedGlint -> "differential strobe retro-reflective lens glint"
+                            else -> "corroborated optical lens glint"
+                        }
+                    )
                     if (magElevated) {
                         append(" + ${telemetryContext.currentMagneticUt.formatUs(0)} µT magnetic anomaly")
                     }
@@ -95,24 +108,30 @@ class OnDeviceVisionFallback {
                     }
                     else -> "Local Optical Signature (Offline Mode)"
                 },
-                shapeProfile = "Circular Lens / Dome Profile",
+                shapeProfile = if (isIr) "Active Near-IR Point Source" else "Optical Glint Point Source",
                 irSignalStatus = if (isIr) "Active 850/940nm IR Locked" else "Passive / No Visible IR",
                 glintSignature = if (isGlint) "Pinpoint Lens Glint Locked" else "Optical Surface",
                 estimatedRangeMeters = 0f,
                 deviceCategory = if (isIr) "HIDDEN_CAMERA" else "SECURITY_CAMERA",
                 cameraVisualCues = spot.label,
                 detectedAtUptimeMs = nowUptimeMs,
-                hasDarkApertureCore = true
+                hasDarkApertureCore = isStrobeVerifiedGlint
             )
 
-            val match = DeviceSignatureMatcher.matchTrackedObject(
-                tracked = seedDevice,
-                nearbySpot = spot,
-                sensorSnapshot = sensorSnap,
-                wirelessSignals = telemetryContext.wirelessSignals,
-                activeSignatures = enabledCatalog,
-                minMatchScore = 54
-            )
+            // Only hydrate to a named catalog hardware model (e.g. Dome / Turret CCTV) when
+            // multi-modal EM/RF or differential strobe corroborates the local optical lock.
+            val match = if (hasMultiModalCorroboration || isStrobeVerifiedGlint) {
+                DeviceSignatureMatcher.matchTrackedObject(
+                    tracked = seedDevice,
+                    nearbySpot = spot,
+                    sensorSnapshot = sensorSnap,
+                    wirelessSignals = telemetryContext.wirelessSignals,
+                    activeSignatures = enabledCatalog,
+                    minMatchScore = 50
+                )
+            } else {
+                null
+            }
 
             val finalDevice = if (match != null) {
                 val sig = match.signature

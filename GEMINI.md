@@ -26,14 +26,18 @@
 
 ## Current Progress & State
 
-- **Last Updated:** PR #2 merged into `main`; added free GitHub Actions Android CI & downloadable `app-debug.apk` workflow (`.github/workflows/android-ci.yml`) and fixed `gemini_debug: false` in `.github/workflows/gemini-agent.yml`.
+- **Last Updated:** V2.1 real-device anti-false-positive & HUD label polish pushed to `main`.
 - **Completed:**
   - **M1–M6 Full Revamp (PR #2 merged into `main`):** Toolchain/Gradle 9.3.1, Room v2 + offline-first Auth/Sync, AES-256 PDF, aligned Firestore rules, rotation-compensated magnetometer, bounded RF/BLE scanner, full-duplex ultrasonic sonar, near-IR & 160×120 strobe glint optics, upgraded AI + multi-modal fusion, ground-up Compose UI/UX + Covert Stealth mode, 355-case 5-tier E2E suite (**483 / 483** total Gradle tests + **62 / 62** Firestore emulator rule checks + Release R8/AppCheck audit + forensic audit all 100% green).
-  - **GitHub Actions Android CI (`.github/workflows/android-ci.yml`):** Automated Debug APK build + downloadable `CameraScout-v2-debug-apk` artifact (30-day retention), 479+ unit/DAO/UI/E2E test pass, release AppCheck classpath leak check, and parallel 62-check Firebase Emulator Firestore rules job.
-  - **Gemini Agent CI Fix (`.github/workflows/gemini-agent.yml`):** Switched `gemini_debug: false` (keeping `upload_artifacts: true`) so long runs never exceed GitHub's 1 MB `$GITHUB_STEP_SUMMARY` limit.
+  - **GitHub Actions Android CI (`.github/workflows/android-ci.yml`):** Automated Debug APK build + downloadable `CameraScout-v2-debug-apk` artifact (30-day retention), 481+ unit/DAO/UI/E2E test pass, release AppCheck classpath leak check, and parallel 62-check Firebase Emulator Firestore rules job.
+  - **V2.1 Real-Device Anti-False-Positive & HUD Fixes:**
+    - Gated passive non-strobe `CAMERA_GLINT` on rear torch illumination (`CameraHudComponents.kt`) to eliminate ambient overhead-light specular false positives on glossy objects when torch/strobe are off.
+    - Added neutral outer-ring guard (`outerMagentaCount <= 2 && outerMeanChroma <= 12`) in `RealTimeVisionAnalyzer.kt` so glossy purple/colored surfaces never false-trigger Near-IR emitter locks.
+    - Hardened `OnDeviceVisionFallback.kt` to drop uncorroborated passive specular glints and stop fabricating `hasDarkApertureCore = true` / `"Dome / Turret CCTV"` without strobe or EM/RF corroboration.
+    - Added vertical chip collision de-overlapping & 12dp edge margins in `TacticalScannerHudOverlay` (`CameraHudComponents.kt`).
+    - Added regression tests in `RealTimeVisionAnalyzerTest.kt` and `VisionAiAndFallbackTest.kt`.
 - **In Progress / Left Off At:**
-  - `main` is fully up to date with M1–M6 + Android CI workflow; ready for on-device Android hardware testing using the downloadable `CameraScout-v2-debug-apk` artifact.
+  - Waiting on `GOOGLE_SERVICES_JSON` repo secret to enable live cloud Gemini Vision AI (`gemini-3.8-flash` / `gemini-3.5-flash-lite`) in CI APK builds so passive daytime cameras are visually recognized.
 - **Next Steps:**
-  1. Download and install `CameraScout-v2-debug-apk` from the latest green **Android CI & Downloadable Debug APK** run onto a physical Android phone and field-test optics (IR/strobe), magnetometer, Covert Stealth/Blackout Veil, RF/BLE, ultrasonic sonar, and AES-256 PDF export.
-  2. (Optional) Add `GOOGLE_SERVICES_JSON` repository secret and run `firebase deploy --only firestore:rules` if enabling live Firebase cloud sync on device builds.
-  3. Capture any real-device UX or sensor tuning feedback for V2.1 polish.
+  1. Add Firebase `google-services.json` (for `com.aistudio.camerascout.vbxkqz`) to GitHub repo secret `GOOGLE_SERVICES_JSON` and re-run **Android CI & Downloadable Debug APK** to bake live Gemini Vision AI into the APK.
+  2. Re-test the fresh APK on-device against both the gym kettlebells (zero false alerts) and the ceiling dome camera (live Gemini Vision detection).
