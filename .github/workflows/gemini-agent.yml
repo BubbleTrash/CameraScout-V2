@@ -1,0 +1,73 @@
+name: Gemini Coding Agent
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  gemini-agent:
+    if: |
+      contains(github.event.comment.body, '@gemini-cli') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git identity & trust workspace for Gemini CLI
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p "${HOME}/.gemini"
+          jq -n --arg dir "${GITHUB_WORKSPACE}" '{($dir): "TRUST_FOLDER"}' > "${HOME}/.gemini/trustedFolders.json"
+
+      - name: Run Gemini CLI Agent
+        uses: google-github-actions/run-gemini-cli@main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          gemini_api_key: ${{ secrets.DEFAULT_GEMINI_PROJECT || secrets.DEFAULT_GEMENI_PROJECT }}
+          gemini_model: 'gemini-4-neon'
+          gemini_debug: true
+          upload_artifacts: true
+          settings: |
+            {
+              "experimental": {
+                "enableAgents": true
+              },
+              "agents": {
+                "overrides": {
+                  "codebase_investigator": {
+                    "enabled": true,
+                    "modelConfig": { "model": "gemini-4-neon" },
+                    "runConfig": { "maxTurns": 50, "maxTimeMinutes": 15 }
+                  },
+                  "generalist": {
+                    "enabled": true,
+                    "modelConfig": { "model": "gemini-4-neon" },
+                    "runConfig": { "maxTurns": 50, "maxTimeMinutes": 15 }
+                  }
+                }
+              }
+            }
+          prompt: |
+            You are an autonomous lead coding agent orchestrating work on CameraScout-V2.
+
+            1. First, read GEMINI.md in the repository root and inspect recent git commits (including branch `revamp/camerascout-v2`) to understand the project architecture, rules, and where previous work left off.
+            2. Spawn as many parallel subagents as needed for the job using both built-in subagents (`codebase_investigator`, `generalist`) and project specialists in `.gemini/agents/` (`android-implementer`, `test-engineer`, `security-r8-auditor`)—all using `gemini-4-neon`. Assign disjoint file scopes to parallel write subagents and coordinate Gradle runs so parallel tasks do not contend on the same build outputs.
+            3. Execute the user's request from the GitHub comment below.
+            4. Run available tests and build/security verification checks to confirm your changes.
+            5. Before finishing, update the "Current Progress & State" section in GEMINI.md with a concise summary of what you completed, which files changed, and the recommended next steps.
+            6. Commit all code changes along with the updated GEMINI.md (do NOT commit generated `.gemini/settings.json`, `.gemini/commands/`, or `.gemini/telemetry.log`) to a branch and open a pull request.
+
+            User request: ${{ github.event.comment.body }}
