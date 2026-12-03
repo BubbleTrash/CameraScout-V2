@@ -26,23 +26,14 @@
 
 ## Current Progress & State
 
-- **Last Updated:** Milestone M6 Complete — all M1–M6 milestones, 5-tier E2E suite (355 cases), live Firebase Emulator rules, Release R8/AppCheck security audit, and forensic audit 100% verified; PR opened from `revamp/camerascout-v2` into `main`.
+- **Last Updated:** PR #2 merged into `main`; added free GitHub Actions Android CI & downloadable `app-debug.apk` workflow (`.github/workflows/android-ci.yml`) and fixed `gemini_debug: false` in `.github/workflows/gemini-agent.yml`.
 - **Completed:**
-  - **M1 (`3c374c2`):** Gradle 9.3.1 / SDK 36.1 toolchain, core contracts, debug/release AppCheck split, `UiTestTags`.
-  - **M2 (`9d3ef24`):** Room v2 + `MIGRATION_1_2`, `LocalGuest` + Google Auth, offline-first `ScanLogStore` & `DeviceSignatureStore`, `PreferencesRepository`, `NetworkReconnectMonitor`, AES-256 `PdfGenerationService`, aligned `firestore.rules`.
-  - **M3 (`36e306f`):** 50 Hz rotation-compensated `MagnetometerSensorManager`, bounded 8s `WirelessSpectrumScanner` + BLE/OUI parsers, full-duplex `UltrasonicSonarManager` + CA-CFAR `UltrasonicEchoDsp`, lifecycle coordinator.
-  - **M4 (`7839a9e`):** Near-IR & 160×120 differential strobe glint optics, `OnDeviceVisionFallback`, `RealTimeVisionAnalyzer`, `CameraFrameCaptureBuffer`, `AiObjectRecognitionService`, `DeviceSignatureMatcher`, `MultiModalFusionEngine`.
-  - **M5 (`46d2a23`):** Ground-up Compose UI/UX revamp, 5 screen ViewModels, `AppContainer`, Covert Stealth brightness/interlock/Blackout Veil, WCAG AA Daylight Audit theme, XML vector icons, legacy asset/screen removal.
-  - **Phase B E2E + Hardening (`7315910`):** 38-file, **343-case 4-tier E2E suite** (`app/src/test/java/com/example/e2e/`) + 12 production hardening fixes (tombstone anti-resurrection, listener synchronization, safe AI JSON parsing, compact-360dp `Dialog` fixes, IO-dispatched preference writes).
-  - **Milestone M6 — Tier 5 Adversarial Hardening, Release R8 Security Audit & Final Verification:**
-    - Added 12-case **Tier 5 Adversarial Hardening** suite at `app/src/test/java/com/example/e2e/tier5/Tier5AdversarialHardeningTest.kt` (concurrent multi-owner Room/cloud races, SQL-injection/RTL/oversized Unicode payloads, `tr-TR`/`de-DE`/`ar-SA` locales, rapid Covert lifecycle + Blackout Veil interleaving, malformed/zero-byte/NaN/Inf sensor/optical/acoustic inputs, legacy unknown Room enums, concurrent Unicode-passphrase AES-256 PDF exports, hostile AI JSON/HTML responses, rapid account-switch storms, bulk category signature toggle + matcher, 250-log Privacy Posture & covert alert bounds, recycled-bitmap/cancel capture races).
-    - **Full Debug & Unit/DAO/UI/E2E Pass:** **483 / 483** total Gradle tests passed (**479 / 479** runnable in `:app:testDebugUnitTest` including **355 / 355** E2E across Tiers 1–5 + **124 / 124** M1–M5 tests, plus **4 / 4** live emulator `ScanLogRepositoryRuleTest`), 0 failed, **0 Kotlin compiler warnings**.
-    - **Live Firebase Auth + Firestore Emulator Pass:** **12 / 12** Node rule blocks (**62 / 62** checks in `firestore.test.js`) + **4 / 4** Kotlin `ScanLogRepositoryRuleTest` passed.
-    - **Release R8 & AppCheck Security Audit Pass:** `:app:minifyReleaseWithR8` succeeded (`73 MB` `mapping.txt`); **zero** `firebase-appcheck-debug` or `DebugAppCheckProviderFactory` references in `releaseRuntimeClasspath` or R8 mapping (only `firebase-appcheck:19.4.0` + `firebase-appcheck-recaptcha:19.2.0`).
-    - **Forensic & AI Studio Audit Pass:** Zero tracked secrets or legacy files; `signingConfigs`, `secrets`, `googleServices`, `app/src/main/res/raw/keep.xml`, and single-database `firebase.json` intact.
+  - **M1–M6 Full Revamp (PR #2 merged into `main`):** Toolchain/Gradle 9.3.1, Room v2 + offline-first Auth/Sync, AES-256 PDF, aligned Firestore rules, rotation-compensated magnetometer, bounded RF/BLE scanner, full-duplex ultrasonic sonar, near-IR & 160×120 strobe glint optics, upgraded AI + multi-modal fusion, ground-up Compose UI/UX + Covert Stealth mode, 355-case 5-tier E2E suite (**483 / 483** total Gradle tests + **62 / 62** Firestore emulator rule checks + Release R8/AppCheck audit + forensic audit all 100% green).
+  - **GitHub Actions Android CI (`.github/workflows/android-ci.yml`):** Automated Debug APK build + downloadable `CameraScout-v2-debug-apk` artifact (30-day retention), 479+ unit/DAO/UI/E2E test pass, release AppCheck classpath leak check, and parallel 62-check Firebase Emulator Firestore rules job.
+  - **Gemini Agent CI Fix (`.github/workflows/gemini-agent.yml`):** Switched `gemini_debug: false` (keeping `upload_artifacts: true`) so long runs never exceed GitHub's 1 MB `$GITHUB_STEP_SUMMARY` limit.
 - **In Progress / Left Off At:**
-  - All M1–M6 revamp deliverables complete and pushed on `revamp/camerascout-v2`; Pull Request opened into `main` awaiting user review/merge.
+  - `main` is fully up to date with M1–M6 + Android CI workflow; ready for on-device Android hardware testing using the downloadable `CameraScout-v2-debug-apk` artifact.
 - **Next Steps:**
-  1. Review and merge the `revamp/camerascout-v2` → `main` Pull Request on `BubbleTrash/CameraScout-V2`.
-  2. (Optional) Set `gemini_debug: false` in `.github/workflows/gemini-agent.yml` if running future long GitHub Actions Gemini CLI runs so `$GITHUB_STEP_SUMMARY` stays under GitHub's 1 MB limit.
-  3. (Optional) Perform on-device hardware smoke validation on a physical Android device (rear near-IR/strobe torch optics, live BLE/Wi-Fi scan, and full-duplex ultrasonic speaker/mic ranging).
+  1. Download and install `CameraScout-v2-debug-apk` from the latest green **Android CI & Downloadable Debug APK** run onto a physical Android phone and field-test optics (IR/strobe), magnetometer, Covert Stealth/Blackout Veil, RF/BLE, ultrasonic sonar, and AES-256 PDF export.
+  2. (Optional) Add `GOOGLE_SERVICES_JSON` repository secret and run `firebase deploy --only firestore:rules` if enabling live Firebase cloud sync on device builds.
+  3. Capture any real-device UX or sensor tuning feedback for V2.1 polish.

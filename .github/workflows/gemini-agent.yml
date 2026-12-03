@@ -38,7 +38,7 @@ jobs:
         with:
           gemini_api_key: ${{ secrets.DEFAULT_GEMINI_PROJECT || secrets.DEFAULT_GEMENI_PROJECT }}
           gemini_model: 'gemini-4-neon'
-          gemini_debug: true
+          gemini_debug: false
           upload_artifacts: true
           settings: |
             {
