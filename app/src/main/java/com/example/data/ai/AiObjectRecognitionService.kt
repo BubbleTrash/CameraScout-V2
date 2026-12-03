@@ -904,7 +904,8 @@ class AiObjectRecognitionService(
             cameraZoomRatio: Float = 1.0f
         ): Pair<String, List<AiRecognizedDevice>> {
             val cleanJson = extractJsonObjectString(jsonString)
-            val root = JSONObject(cleanJson)
+            val root = runCatching { JSONObject(cleanJson) }.getOrNull()
+                ?: return Pair("Unable to parse vision response.", emptyList())
             val arr = root.optJSONArray("detections")
             val list = mutableListOf<AiRecognizedDevice>()
             if (arr != null) {

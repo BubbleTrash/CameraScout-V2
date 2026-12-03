@@ -36,7 +36,11 @@ class SettingsViewModel(
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
-    private val prefWriter = DebouncedPreferenceWriter(viewModelScope, debounceMs = 150L)
+    private val prefWriter = DebouncedPreferenceWriter(
+        scope = viewModelScope,
+        debounceMs = 150L,
+        context = container.dispatchers.io
+    )
 
     init {
         viewModelScope.launch {

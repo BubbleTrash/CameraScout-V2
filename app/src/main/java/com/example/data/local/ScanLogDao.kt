@@ -108,16 +108,9 @@ interface ScanLogDao {
     ) {
         val pendingDeletes = getPendingDeletes(ownerUserId).map { it.id }.toSet()
         val pendingUpserts = getPendingUpserts(ownerUserId).map { it.id }.toSet()
-        val rawCloudIds = cloudLogs.map { it.id }.toSet()
 
-        // Clean up tombstones that the cloud has already deleted
-        for (deletedId in pendingDeletes) {
-            if (deletedId !in rawCloudIds) {
-                hardDelete(ownerUserId, deletedId)
-            }
-        }
-
-        // Only upsert cloud entries that aren't locally tombstoned or superseded by a pending local edit
+        // Only upsert cloud entries that aren't locally tombstoned or superseded by a pending local edit;
+        // PENDING_DELETE tombstones remain durable until cloudPort.deleteScanLog explicitly succeeds.
         val toUpsert = cloudLogs
             .filter { it.id !in pendingDeletes && it.id !in pendingUpserts }
             .map { it.copy(ownerUserId = ownerUserId, syncState = SyncStatus.SYNCED) }

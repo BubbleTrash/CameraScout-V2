@@ -134,7 +134,7 @@ class CameraFrameCaptureBuffer {
                 bmp.recycle()
             }
         } else {
-            pending.deferred.cancel()
+            pending.deferred.complete(null)
         }
     }
 

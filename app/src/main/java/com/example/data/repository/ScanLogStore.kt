@@ -116,6 +116,7 @@ class OfflineFirstScanLogRepository(
             entities.map { it.toDomain() }
         }
 
+    @Synchronized
     fun startCloudSync(ownerUserId: String, scope: CoroutineScope) {
         stopCloudSync()
         if (!isCloudEligible(ownerUserId)) return
@@ -140,6 +141,7 @@ class OfflineFirstScanLogRepository(
         }
     }
 
+    @Synchronized
     fun stopCloudSync() {
         cloudObserverJob?.cancel()
         cloudObserverJob = null

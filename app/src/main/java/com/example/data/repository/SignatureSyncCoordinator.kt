@@ -202,18 +202,11 @@ class SignatureSyncCoordinator(
                 syncState = SyncStatus.SYNCED
             )
         }
-        val rawCloudIds = scopedCloud.map { it.id }.toSet()
-
-        // Read durable Room tombstones and pending upserts (survives full app restart!)
+        // Read durable Room tombstones and pending upserts (survives full app restart!).
+        // Keep PENDING_DELETE tombstones durable until cloudPort.deleteCustomSignature() succeeds
+        // so an initial empty snapshot after restart cannot drop the tombstone before a stale snapshot arrives.
         val persistedDeletes = localRepository.getPendingDeletesForOwner(effectiveOwnerId)
         val pendingDeleteIds = persistedDeletes.map { it.id }.toSet()
-
-        // Remove tombstones already absent in cloud
-        for (tombstone in persistedDeletes) {
-            if (tombstone.id !in rawCloudIds) {
-                localRepository.hardDeleteCustomForOwner(effectiveOwnerId, tombstone.id)
-            }
-        }
 
         val effectiveCloudSignatures = scopedCloud.filter { it.id !in pendingDeleteIds }
         val effectiveCloudIds = effectiveCloudSignatures.map { it.id }.toSet()
@@ -528,33 +521,37 @@ class OfflineFirstDeviceSignatureStore(
     private var syncStateForwardJob: Job? = null
 
     fun attachSession(ownerUserId: String, scope: CoroutineScope) {
-        detachSession()
-        val coordinator = SignatureSyncCoordinator(
-            localRepository = localRepository,
-            cloudPort = if (ownerUserId == SessionState.LOCAL_GUEST_OWNER_ID) null else cloudPortProvider(ownerUserId),
-            currentUserId = ownerUserId,
-            networkReconnectSource = networkReconnectSource,
-            ioDispatcher = ioDispatcher,
-            clock = clock
-        )
         synchronized(lock) {
+            detachSessionLocked()
+            val coordinator = SignatureSyncCoordinator(
+                localRepository = localRepository,
+                cloudPort = if (ownerUserId == SessionState.LOCAL_GUEST_OWNER_ID) null else cloudPortProvider(ownerUserId),
+                currentUserId = ownerUserId,
+                networkReconnectSource = networkReconnectSource,
+                ioDispatcher = ioDispatcher,
+                clock = clock
+            )
             activeOwnerId = ownerUserId
             activeCoordinator = coordinator
-        }
-        coordinator.start(scope)
-        syncStateForwardJob = scope.launch(ioDispatcher) {
-            coordinator.syncState.collect { state -> _syncState.value = state }
+            coordinator.start(scope)
+            syncStateForwardJob = scope.launch(ioDispatcher) {
+                coordinator.syncState.collect { state -> _syncState.value = state }
+            }
         }
     }
 
     fun detachSession() {
+        synchronized(lock) {
+            detachSessionLocked()
+        }
+    }
+
+    private fun detachSessionLocked() {
         syncStateForwardJob?.cancel()
         syncStateForwardJob = null
-        synchronized(lock) {
-            activeCoordinator?.stop()
-            activeCoordinator = null
-            activeOwnerId = null
-        }
+        activeCoordinator?.stop()
+        activeCoordinator = null
+        activeOwnerId = null
         _syncState.value = SignatureCloudSyncState.LocalOnly
     }
 

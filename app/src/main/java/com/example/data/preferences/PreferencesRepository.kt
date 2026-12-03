@@ -267,7 +267,8 @@ class PreferencesRepository(
  */
 class DebouncedPreferenceWriter(
     private val scope: CoroutineScope,
-    private val debounceMs: Long = 200L
+    private val debounceMs: Long = 200L,
+    private val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
 ) {
     private val lock = Any()
     private val jobs = mutableMapOf<String, Job>()
@@ -275,7 +276,7 @@ class DebouncedPreferenceWriter(
     fun submit(key: String, block: suspend () -> Unit) {
         synchronized(lock) {
             jobs[key]?.cancel()
-            jobs[key] = scope.launch {
+            jobs[key] = scope.launch(context) {
                 if (debounceMs > 0L) delay(debounceMs)
                 block()
             }

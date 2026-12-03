@@ -190,16 +190,9 @@ interface DeviceSignatureDao {
     ) {
         val pendingDeletes = getPendingDeletesForOwner(ownerUserId).map { it.id }.toSet()
         val pendingUpserts = getPendingUpsertsForOwner(ownerUserId).map { it.id }.toSet() + additionalPreserveIds
-        val rawCloudIds = cloudSignatures.map { it.id }.toSet()
 
-        // Remove tombstones that cloud has already deleted
-        for (deletedId in pendingDeletes) {
-            if (deletedId !in rawCloudIds) {
-                hardDeleteCustomForOwner(deletedId, ownerUserId)
-            }
-        }
-
-        // Upsert cloud items not locally tombstoned or awaiting local upload
+        // Upsert cloud items not locally tombstoned or awaiting local upload;
+        // PENDING_DELETE tombstones remain durable until cloudPort.deleteCustomSignature succeeds.
         val toUpsert = cloudSignatures
             .filter { it.id !in pendingDeletes && it.id !in pendingUpserts }
             .map {

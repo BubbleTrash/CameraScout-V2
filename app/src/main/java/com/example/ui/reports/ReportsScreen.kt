@@ -628,116 +628,54 @@ private fun PdfExportDialog(
     var passphrase by remember { mutableStateOf("") }
     var unencryptedExplicit by remember { mutableStateOf(false) }
 
-    AlertDialog(
+    androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.testTag(UiTestTags.PDF_EXPORT_DIALOG),
-        containerColor = MaterialTheme.colorScheme.surface,
-        title = { Text("Export Forensic Audit PDF", style = MaterialTheme.typography.titleLarge) },
-        text = {
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 24.dp)
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(20.dp))
+                .testTag(UiTestTags.PDF_EXPORT_DIALOG)
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                when (exportState) {
-                    PdfExportUiState.Idle -> {
-                        OutlinedTextField(
-                            value = facility,
-                            onValueChange = { facility = it },
-                            label = { Text("Facility / Room Name") },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag(UiTestTags.PDF_FACILITY_INPUT)
-                        )
-                        OutlinedTextField(
-                            value = passphrase,
-                            onValueChange = { passphrase = it },
-                            label = { Text("AES-256 Passphrase (Required unless unencrypted)") },
-                            enabled = !unencryptedExplicit,
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag(UiTestTags.PDF_PASSPHRASE_INPUT)
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Explicitly export unencrypted PDF",
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Switch(
-                                checked = unencryptedExplicit,
-                                onCheckedChange = { unencryptedExplicit = it },
-                                modifier = Modifier.testTag(UiTestTags.PDF_UNENCRYPTED_SWITCH)
-                            )
-                        }
-                    }
+                Text(
+                    text = "Export Forensic Audit PDF",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
 
-                    PdfExportUiState.Exporting -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp)
-                                .testTag(UiTestTags.PDF_EXPORT_LOADING),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.size(28.dp))
-                            Text("Generating forensic audit dossier...", style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-
-                    is PdfExportUiState.Ready -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag(UiTestTags.PDF_EXPORT_READY),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = if (exportState.report.isEncrypted) {
-                                    "AES-256 Encrypted PDF Ready"
-                                } else {
-                                    "Unencrypted Audit PDF Ready"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = "Cipher: ${exportState.report.cipherSpec} • Findings: ${exportState.report.logCount}",
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                            Text(
-                                text = "SHA-256: ${exportState.report.sha256Fingerprint.take(24)}…",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    is PdfExportUiState.Error -> {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag(UiTestTags.PDF_EXPORT_ERROR),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = exportState.message,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.error
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    when (exportState) {
+                        PdfExportUiState.Idle -> {
+                            OutlinedTextField(
+                                value = facility,
+                                onValueChange = { facility = it },
+                                label = { Text("Facility / Room Name") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag(UiTestTags.PDF_FACILITY_INPUT)
                             )
                             OutlinedTextField(
                                 value = passphrase,
                                 onValueChange = { passphrase = it },
-                                label = { Text("AES-256 Passphrase") },
+                                label = { Text("AES-256 Passphrase (Required unless unencrypted)") },
                                 enabled = !unencryptedExplicit,
                                 visualTransformation = PasswordVisualTransformation(),
                                 singleLine = true,
@@ -745,65 +683,151 @@ private fun PdfExportDialog(
                                     .fillMaxWidth()
                                     .testTag(UiTestTags.PDF_PASSPHRASE_INPUT)
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Explicitly export unencrypted PDF",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Switch(
+                                    checked = unencryptedExplicit,
+                                    onCheckedChange = { unencryptedExplicit = it },
+                                    modifier = Modifier.testTag(UiTestTags.PDF_UNENCRYPTED_SWITCH)
+                                )
+                            }
+                        }
+
+                        PdfExportUiState.Exporting -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp)
+                                    .testTag(UiTestTags.PDF_EXPORT_LOADING),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                Text("Generating forensic audit dossier...", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+
+                        is PdfExportUiState.Ready -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag(UiTestTags.PDF_EXPORT_READY),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = if (exportState.report.isEncrypted) {
+                                        "AES-256 Encrypted PDF Ready"
+                                    } else {
+                                        "Unencrypted Audit PDF Ready"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "Cipher: ${exportState.report.cipherSpec} • Findings: ${exportState.report.logCount}",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                                Text(
+                                    text = "SHA-256: ${exportState.report.sha256Fingerprint.take(24)}…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        is PdfExportUiState.Error -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag(UiTestTags.PDF_EXPORT_ERROR),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = exportState.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                OutlinedTextField(
+                                    value = passphrase,
+                                    onValueChange = { passphrase = it },
+                                    label = { Text("AES-256 Passphrase") },
+                                    enabled = !unencryptedExplicit,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag(UiTestTags.PDF_PASSPHRASE_INPUT)
+                                )
+                            }
                         }
                     }
                 }
-            }
-        },
-        confirmButton = {
-            when (exportState) {
-                PdfExportUiState.Idle -> {
-                    Button(
-                        onClick = { onConfirmExport(facility, passphrase, unencryptedExplicit) },
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
                         modifier = Modifier
                             .defaultMinSize(minHeight = 48.dp)
                             .semantics { role = Role.Button }
-                            .testTag(UiTestTags.PDF_CONFIRM_BTN)
+                            .testTag(
+                                if (exportState is PdfExportUiState.Idle) UiTestTags.PDF_CANCEL_BTN
+                                else UiTestTags.PDF_DISMISS_BTN
+                            )
                     ) {
-                        Text("Generate PDF", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = if (exportState is PdfExportUiState.Idle) "Cancel" else "Close",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                    when (exportState) {
+                        PdfExportUiState.Idle -> {
+                            Button(
+                                onClick = { onConfirmExport(facility, passphrase, unencryptedExplicit) },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .semantics { role = Role.Button }
+                                    .testTag(UiTestTags.PDF_CONFIRM_BTN)
+                            ) {
+                                Text("Generate PDF", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        is PdfExportUiState.Ready -> {
+                            Button(
+                                onClick = { onShare(exportState.shareIntent) },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .semantics { role = Role.Button }
+                                    .testTag(UiTestTags.PDF_SHARE_BTN)
+                            ) {
+                                Text("Share PDF", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        is PdfExportUiState.Error -> {
+                            Button(
+                                onClick = { onConfirmExport(facility, passphrase, unencryptedExplicit) },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .semantics { role = Role.Button }
+                                    .testTag(UiTestTags.PDF_RETRY_BTN)
+                            ) {
+                                Text("Retry", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                        PdfExportUiState.Exporting -> {}
                     }
                 }
-                is PdfExportUiState.Ready -> {
-                    Button(
-                        onClick = { onShare(exportState.shareIntent) },
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .semantics { role = Role.Button }
-                            .testTag(UiTestTags.PDF_SHARE_BTN)
-                    ) {
-                        Text("Share PDF", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-                is PdfExportUiState.Error -> {
-                    Button(
-                        onClick = { onConfirmExport(facility, passphrase, unencryptedExplicit) },
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .semantics { role = Role.Button }
-                            .testTag(UiTestTags.PDF_RETRY_BTN)
-                    ) {
-                        Text("Retry", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
-                PdfExportUiState.Exporting -> {}
-            }
-        },
-        dismissButton = {
-            OutlinedButton(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .semantics { role = Role.Button }
-                    .testTag(
-                        if (exportState is PdfExportUiState.Idle) UiTestTags.PDF_CANCEL_BTN
-                        else UiTestTags.PDF_DISMISS_BTN
-                    )
-            ) {
-                Text(
-                    text = if (exportState is PdfExportUiState.Idle) "Cancel" else "Close",
-                    style = MaterialTheme.typography.labelLarge
-                )
             }
         }
-    )
+    }
 }

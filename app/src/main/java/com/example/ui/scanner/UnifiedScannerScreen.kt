@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -52,7 +54,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -577,22 +578,52 @@ fun UnifiedScannerScreen(
     }
 
     // =========================================================================
-    // Single Consolidated Tuning ModalBottomSheet
+    // Single Consolidated Tuning Bottom Sheet
     // =========================================================================
     if (state.showTuningSheet) {
-        ModalBottomSheet(
+        androidx.compose.ui.window.Dialog(
             onDismissRequest = viewModel::closeTuningSheet,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.testTag(UiTestTags.SCANNER_TUNING_SHEET)
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
         ) {
-            ScannerTuningSheetContent(
-                state = state,
-                onIrSensitivityChanged = viewModel::setIrSensitivity,
-                onGlintThresholdChanged = viewModel::setGlintThreshold,
-                onUpdateAiSettings = viewModel::updateAiSettings,
-                onResetDefaults = viewModel::resetAiSettingsToDefaults
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f))
+                    .clickable(onClick = viewModel::closeTuningSheet),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 560.dp)
+                        .clickable(enabled = false, onClick = {})
+                        .testTag(UiTestTags.SCANNER_TUNING_SHEET)
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 10.dp, bottom = 4.dp)
+                                .size(width = 36.dp, height = 4.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+                                    RoundedCornerShape(2.dp)
+                                )
+                        )
+                        ScannerTuningSheetContent(
+                            state = state,
+                            onIrSensitivityChanged = viewModel::setIrSensitivity,
+                            onGlintThresholdChanged = viewModel::setGlintThreshold,
+                            onUpdateAiSettings = viewModel::updateAiSettings,
+                            onResetDefaults = viewModel::resetAiSettingsToDefaults
+                        )
+                    }
+                }
+            }
         }
     }
 

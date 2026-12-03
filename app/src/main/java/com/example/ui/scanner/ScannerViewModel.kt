@@ -76,7 +76,11 @@ class ScannerViewModel(
     private val _uiState = MutableStateFlow(ScannerUiState())
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
-    private val prefWriter = DebouncedPreferenceWriter(viewModelScope, debounceMs = 150L)
+    private val prefWriter = DebouncedPreferenceWriter(
+        scope = viewModelScope,
+        debounceMs = 150L,
+        context = container.dispatchers.io
+    )
     private val hotspotTracker = OpticalHotspotTracker()
     private val retentionEngine = DetectionWindowRetentionEngine()
     private val temporalConfirmer = TemporalDetectionConfirmer()
@@ -337,14 +341,16 @@ class ScannerViewModel(
     fun updateAiSettings(transform: (AiDetectorSettings) -> AiDetectorSettings) {
         val updated = transform(_uiState.value.aiDetectorSettings)
         _uiState.update { it.copy(aiDetectorSettings = updated) }
-        prefWriter.submit("ai_settings") { container.preferencesRepository.saveAiDetectorSettings(updated) }
+        viewModelScope.launch(container.dispatchers.io) {
+            container.preferencesRepository.saveAiDetectorSettings(updated)
+        }
         recomputeFusedObjects()
     }
 
     fun resetAiSettingsToDefaults() {
         val defaults = AiDetectorSettings()
         _uiState.update { it.copy(aiDetectorSettings = defaults) }
-        viewModelScope.launch {
+        viewModelScope.launch(container.dispatchers.io) {
             container.preferencesRepository.resetAiDetectorSettings()
         }
         recomputeFusedObjects()

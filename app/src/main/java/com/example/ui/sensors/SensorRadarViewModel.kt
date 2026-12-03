@@ -62,7 +62,11 @@ class SensorRadarViewModel(
     private val _uiState = MutableStateFlow(SensorRadarUiState())
     val uiState: StateFlow<SensorRadarUiState> = _uiState.asStateFlow()
 
-    private val prefWriter = DebouncedPreferenceWriter(viewModelScope, debounceMs = 150L)
+    private val prefWriter = DebouncedPreferenceWriter(
+        scope = viewModelScope,
+        debounceMs = 150L,
+        context = container.dispatchers.io
+    )
 
     init {
         viewModelScope.launch {
