@@ -12,9 +12,14 @@ import kotlin.math.roundToInt
  * Pure-Kotlin signature matching engine that hydrates AI-verified detections and matches
  * strictly corroborated multi-sensor anomalies against the Room [DeviceSignatureEntity] catalog.
  *
- * ANTI-FALSE-POSITIVE INVARIANT:
- * A bare geometric rectangle with NO active optical (IR/glint) or EM/RF corroboration NEVER
- * receives free negative-evidence points and ALWAYS returns `null` from [matchTrackedObject].
+ * ANTI-FALSE-POSITIVE INVARIANTS (M4):
+ * 1. A bare geometric rectangle with NO active optical (IR/glint) or EM/RF corroboration NEVER
+ *    receives free negative-evidence points and ALWAYS returns `null` from [matchTrackedObject].
+ * 2. Expanded `Locale.US` [rfStopwords] and token-boundary matching guarantee generic home Wi-Fi
+ *    / BLE strings (`"Home_5G"`, `"BLE_Speaker"`, `"5GHz"`, `"2.4GHz"`) NEVER false-match catalog
+ *    surveillance signatures.
+ * 3. [hydrateAiDetectionWithCatalog] strictly honors `isActiveInDetector == true` so muted
+ *    signatures never hydrate AI detections.
  */
 object DeviceSignatureMatcher {
 
@@ -27,8 +32,8 @@ object DeviceSignatureMatcher {
     /**
      * Evaluates a tracked object + live multi-modal telemetry against all active signatures in the
      * Room database. Requires at least one active physical corroboration cue (IR lock, lens glint
-     * lock, elevated EM + AC ripple, or RF vendor token match) so ordinary walls/furniture can
-     * never produce false signature matches.
+     * lock, elevated EM + AC ripple, or discriminative RF vendor token match) so ordinary walls,
+     * furniture, or benign `"Home_5G"` / `"BLE_Speaker"` traffic never produce false matches.
      */
     fun matchTrackedObject(
         tracked: AiRecognizedDevice,
@@ -60,12 +65,11 @@ object DeviceSignatureMatcher {
 
         val elevatedMag = sensorSnapshot.deltaUt >= 18f || sensorSnapshot.magnitudeUt >= 72f
         val hasAcRipple = sensorSnapshot.acRippleRmsUt >= 1.6f
-        val wirelessText = wirelessSignals.take(6).joinToString(" ") {
-            "${it.nameOrSsid} ${it.vendorHint} ${it.protocol}"
-        }.lowercase()
+        val observedWirelessTokens = tokenizeWirelessSignals(wirelessSignals)
 
-        // Hard gate: require at least one active optical, EM+ripple, or RF corroboration signal
-        val hasAnyActiveSensorSignal = hasIrLock || hasGlintLock || (elevatedMag && hasAcRipple) || wirelessText.isNotBlank()
+        // Hard gate: require at least one active optical, EM+ripple, or discriminative RF signal
+        val hasAnyActiveSensorSignal =
+            hasIrLock || hasGlintLock || (elevatedMag && hasAcRipple) || observedWirelessTokens.isNotEmpty()
         if (!hasAnyActiveSensorSignal) return null
 
         var best: SignatureMatchResult? = null
@@ -81,7 +85,7 @@ object DeviceSignatureMatcher {
             val geometryExact = sig.shapeGeometry.equals(inferredGeometry, ignoreCase = true)
             if (geometryExact) {
                 score += 18f
-                cues.add("Shape:${sig.shapeGeometry.lowercase().replace('_', ' ')}")
+                cues.add("Shape:${sig.shapeGeometry.lowercaseUs().replace('_', ' ')}")
             } else if (isAdjacentGeometry(sig.shapeGeometry, inferredGeometry)) {
                 score += 8f
             }
@@ -145,8 +149,8 @@ object DeviceSignatureMatcher {
                 }
             }
 
-            // 6. Wireless SSID / BLE vendor keyword correlation (0..14 pts)
-            if (wirelessText.isNotBlank() && matchesWirelessHint(sig.wirelessSignatureHint, wirelessText)) {
+            // 6. Discriminative wireless SSID / BLE vendor token correlation (0..14 pts)
+            if (observedWirelessTokens.isNotEmpty() && matchesWirelessHint(sig.wirelessSignatureHint, observedWirelessTokens)) {
                 score += 14f
                 corroboratedCueCount++
                 cues.add("RF Match")
@@ -257,19 +261,20 @@ object DeviceSignatureMatcher {
     }
 
     /**
-     * Hydrates a Gemini Vision detection with matching Room database metadata (camera visual cues,
-     * category, and verification checklist) whenever Gemini returns a `matchedSignatureId` or
-     * closely matches a signature name.
+     * Hydrates a Gemini Vision detection with matching **active** Room database metadata
+     * (`isActiveInDetector == true`). Muted/disabled signatures are strictly excluded.
      */
     fun hydrateAiDetectionWithCatalog(
         detection: AiRecognizedDevice,
         catalog: List<DeviceSignatureEntity>
     ): AiRecognizedDevice {
-        if (catalog.isEmpty()) return detection
+        val activeCatalog = catalog.filter { it.isActiveInDetector }
+        if (activeCatalog.isEmpty()) return detection
+
         val byId = detection.matchedSignatureId?.let { id ->
-            catalog.firstOrNull { it.id.equals(id, ignoreCase = true) }
+            activeCatalog.firstOrNull { it.id.equals(id, ignoreCase = true) }
         }
-        val matchedSig = byId ?: catalog.firstOrNull { sig ->
+        val matchedSig = byId ?: activeCatalog.firstOrNull { sig ->
             detection.objectName.contains(sig.name, ignoreCase = true) ||
                 sig.name.contains(detection.objectName, ignoreCase = true)
         } ?: return detection
@@ -306,19 +311,55 @@ object DeviceSignatureMatcher {
             (sigGeo == "COMPACT_RECT_BLOCK" && inferredGeo == "WIDE_GRILLE_HOUSING")
     }
 
-    private val rfStopwords = setOf(
+    private val tokenSplitRegex = Regex("[^a-z0-9]+")
+
+    /**
+     * Expanded `Locale.US` stopword list stripping generic frequency bands (`4ghz`, `5ghz`, `2ghz`,
+     * `6ghz`), generic protocols (`ble`, `bluetooth`, `wifi`), and everyday home device nouns
+     * (`home`, `speaker`, `network`, `router`, etc.) so benign Wi-Fi/BLE beacons never false-match.
+     */
+    internal val rfStopwords = setOf(
         "the", "and", "for", "with", "from", "into", "near", "only", "none", "low", "high",
         "passive", "active", "device", "signal", "signals", "wireless", "radio", "band",
         "ghz", "mhz", "wifi", "custom", "profile", "hidden", "ssid", "often", "local", "room",
-        "during", "may", "can", "use", "uses", "using", "based", "link", "data", "audio", "video"
+        "during", "may", "can", "use", "uses", "using", "based", "link", "data", "audio", "video",
+        "4ghz", "5ghz", "2ghz", "6ghz", "ble", "bluetooth", "home", "speaker", "speakers",
+        "standard", "ieee", "802", "transceiver", "peripheral", "beacon", "unnamed", "broadcast",
+        "dual", "client", "access", "point", "smart", "module", "stream", "camera", "wired",
+        "open", "strong", "nearby", "periodic", "always", "powered", "normal", "remote", "pairing",
+        "optional", "generic", "bridge", "direct", "detectable", "rssi", "dbm", "advertisement",
+        "magnetic", "magnet", "mount", "battery", "ripple", "switching", "continuous", "network",
+        "router", "sensor", "power", "bus", "bars", "mains", "cord", "wire", "behind", "frame",
+        "wall", "table", "ceiling", "corner", "box", "slot", "rear", "bottom", "short", "range",
+        "prefix", "inside", "dummy", "security", "housing", "chipset", "streaming", "bedside",
+        "recorder", "recording", "zero", "emission", "while", "inspect", "physically", "voice",
+        "activated", "flash", "sync", "ferromagnetic", "signature", "analog", "carrier", "trailing",
+        "thin", "antenna", "key", "visual", "cue", "burst", "positioning", "extreme", "spike",
+        "mounting", "magnets", "acting", "covert", "primary", "lid", "closure", "along", "screen",
+        "bezel", "emits", "transformer", "flux", "hvac", "controller", "door", "window", "close",
+        "reed", "cable", "stb", "lab"
     )
 
-    private fun matchesWirelessHint(signatureHint: String, observedWirelessLower: String): Boolean {
-        if (signatureHint.isBlank() || observedWirelessLower.isBlank()) return false
-        val dynamicTokens = signatureHint.lowercase()
-            .split(Regex("[^a-z0-9]+"))
+    private fun tokenizeWirelessSignals(wirelessSignals: List<WirelessSignalItem>): Set<String> {
+        if (wirelessSignals.isEmpty()) return emptySet()
+        val tokens = HashSet<String>()
+        for (sig in wirelessSignals.take(8)) {
+            val raw = "${sig.nameOrSsid} ${sig.vendorHint} ${sig.protocol}".lowercaseUs()
+            for (tok in raw.split(tokenSplitRegex)) {
+                if (tok.length >= 3 && tok !in rfStopwords) {
+                    tokens.add(tok)
+                }
+            }
+        }
+        return tokens
+    }
+
+    internal fun matchesWirelessHint(signatureHint: String, observedWirelessTokens: Set<String>): Boolean {
+        if (signatureHint.isBlank() || observedWirelessTokens.isEmpty()) return false
+        val dynamicTokens = signatureHint.lowercaseUs()
+            .split(tokenSplitRegex)
             .filter { it.length >= 3 && it !in rfStopwords }
             .distinct()
-        return dynamicTokens.any { token -> observedWirelessLower.contains(token) }
+        return dynamicTokens.any { token -> token in observedWirelessTokens }
     }
 }

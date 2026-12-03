@@ -1,29 +1,186 @@
 package com.example.data.model
 
+import com.example.util.uppercaseUs
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
+
+enum class DetectionType(
+    val displayLabel: String,
+    val legacyCode: String
+) {
+    OPTICAL_IR("Infrared (850/940nm)", "OPTICAL_IR"),
+    LENS_GLINT("Specular Lens Glint", "LENS_REFLECTION"),
+    MAGNETIC_EMF("Magnetic / EMF Flux", "MAGNETIC_RF"),
+    RF_WIRELESS("Wi-Fi / BLE Spectrum", "NETWORK_SIGNAL"),
+    AI_VISION("AI Vision Recognition", "AI_OBJECT"),
+    PROXIMITY_SONAR("Proximity / Ultrasonic Sonar", "PROXIMITY_SONAR"),
+    MANUAL_INSPECTION("Manual Physical Inspection", "MANUAL_INSPECTION");
+
+    companion object {
+        fun fromCodeOrNull(raw: String?): DetectionType? = when (raw?.trim()?.uppercaseUs()) {
+            "OPTICAL_IR" -> OPTICAL_IR
+            "LENS_GLINT", "LENS_REFLECTION" -> LENS_GLINT
+            "MAGNETIC_EMF", "MAGNETIC_RF" -> MAGNETIC_EMF
+            "RF_WIRELESS", "NETWORK_SIGNAL" -> RF_WIRELESS
+            "AI_VISION", "AI_OBJECT" -> AI_VISION
+            "PROXIMITY_SONAR" -> PROXIMITY_SONAR
+            "MANUAL_INSPECTION" -> MANUAL_INSPECTION
+            else -> null
+        }
+
+        fun fromCode(raw: String?, default: DetectionType = MANUAL_INSPECTION): DetectionType =
+            fromCodeOrNull(raw) ?: default
+    }
+}
+
+enum class ThreatLevel(
+    val displayLabel: String,
+    val severityRank: Int
+) {
+    LOW("Low", 0),
+    MEDIUM("Medium", 1),
+    HIGH("High", 2),
+    CRITICAL("Critical", 3);
+
+    companion object {
+        fun fromCodeOrNull(raw: String?): ThreatLevel? = when (raw?.trim()?.uppercaseUs()) {
+            "LOW" -> LOW
+            "MEDIUM" -> MEDIUM
+            "HIGH" -> HIGH
+            "CRITICAL" -> CRITICAL
+            else -> null
+        }
+
+        fun fromCode(raw: String?, default: ThreatLevel = MEDIUM): ThreatLevel =
+            fromCodeOrNull(raw) ?: default
+    }
+}
+
+enum class ScanLogStatus(val displayLabel: String) {
+    ACTIVE("Active"),
+    RESOLVED("Resolved"),
+    FALSE_POSITIVE("False Positive");
+
+    companion object {
+        fun fromCodeOrNull(raw: String?): ScanLogStatus? = when (raw?.trim()?.uppercaseUs()) {
+            "ACTIVE" -> ACTIVE
+            "RESOLVED" -> RESOLVED
+            "FALSE_POSITIVE" -> FALSE_POSITIVE
+            else -> null
+        }
+
+        fun fromCode(raw: String?, default: ScanLogStatus = ACTIVE): ScanLogStatus =
+            fromCodeOrNull(raw) ?: default
+    }
+}
 
 @IgnoreExtraProperties
 data class ScanLog(
     @DocumentId val id: String = "",
     val userId: String = "",
     val title: String = "",
-    val detectionType: String = "OPTICAL_IR", // OPTICAL_IR, LENS_REFLECTION, AI_OBJECT, MAGNETIC_RF, NETWORK_SIGNAL
-    val threatLevel: String = "MEDIUM",       // LOW, MEDIUM, HIGH, CRITICAL
-    val status: String = "ACTIVE",            // ACTIVE, RESOLVED, FALSE_POSITIVE
+    val detectionType: String = DetectionType.OPTICAL_IR.name,
+    val threatLevel: String = ThreatLevel.MEDIUM.name,
+    val status: String = ScanLogStatus.ACTIVE.name,
     val roomLocation: String = "Bedroom Inspection",
     val sensorSummary: String = "",
     val aiAnalysis: String = "",
     val confidenceScore: Long = 80L,
+    // Legacy non-null fields retained for M1-M4 compile compatibility with untouched legacy
+    // callers (ScanLogRepository, PdfGenerationService, PrivacyDashboardScreen, CameraScoutViewModel).
+    // Defaults are neutral (0.0 / 0L / "") — NEVER fabricating -50 dBm or "N/A".
     val peakMagnitudeUt: Double = 0.0,
-    val signalStrengthDbm: Long = -50L,
-    val macOrBssid: String = "N/A",
+    val signalStrengthDbm: Long = 0L,
+    val macOrBssid: String = "",
     val notes: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
-    @ServerTimestamp val updatedAt: Timestamp? = null
-)
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+    // Canonical nullable modality-specific telemetry (null = not measured by this modality)
+    val measuredPeakMagnitudeUt: Double? = null,
+    val measuredSignalStrengthDbm: Int? = null,
+    val measuredMacOrBssid: String? = null,
+    // Offline-first Room timestamps (epoch millis)
+    val createdAtEpochMs: Long = 0L,
+    val updatedAtEpochMs: Long = 0L
+) {
+    @get:Exclude
+    val detectionTypeEnum: DetectionType
+        get() = DetectionType.fromCode(detectionType)
+
+    @get:Exclude
+    val threatLevelEnum: ThreatLevel
+        get() = ThreatLevel.fromCode(threatLevel)
+
+    @get:Exclude
+    val statusEnum: ScanLogStatus
+        get() = ScanLogStatus.fromCode(status)
+
+    @get:Exclude
+    val resolvedPeakMagnitudeUt: Double?
+        get() = measuredPeakMagnitudeUt ?: peakMagnitudeUt.takeIf { it > 0.0 }
+
+    @get:Exclude
+    val resolvedSignalStrengthDbm: Int?
+        get() = measuredSignalStrengthDbm ?: signalStrengthDbm.takeIf { it < 0L }?.toInt()
+
+    @get:Exclude
+    val resolvedMacOrBssid: String?
+        get() = measuredMacOrBssid?.takeIf { it.isNotBlank() }
+            ?: macOrBssid.takeIf {
+                it.isNotBlank() &&
+                    !it.equals("N/A", ignoreCase = true) &&
+                    !it.equals("OPTICAL-AI-FRAME", ignoreCase = true)
+            }
+
+    companion object {
+        fun create(
+            id: String = "",
+            userId: String = "",
+            title: String,
+            detectionType: DetectionType,
+            threatLevel: ThreatLevel = ThreatLevel.MEDIUM,
+            status: ScanLogStatus = ScanLogStatus.ACTIVE,
+            roomLocation: String = "General Area",
+            sensorSummary: String = "",
+            aiAnalysis: String = "",
+            confidenceScore: Int = 80,
+            peakMagnitudeUt: Double? = null,
+            signalStrengthDbm: Int? = null,
+            macOrBssid: String? = null,
+            notes: String = "",
+            createdAtEpochMs: Long = 0L,
+            updatedAtEpochMs: Long = createdAtEpochMs
+        ): ScanLog {
+            val cleanMac = macOrBssid?.trim()?.takeIf { it.isNotEmpty() }
+            return ScanLog(
+                id = id,
+                userId = userId,
+                title = title,
+                detectionType = detectionType.name,
+                threatLevel = threatLevel.name,
+                status = status.name,
+                roomLocation = roomLocation,
+                sensorSummary = sensorSummary,
+                aiAnalysis = aiAnalysis,
+                confidenceScore = confidenceScore.toLong().coerceIn(0L, 100L),
+                peakMagnitudeUt = peakMagnitudeUt ?: 0.0,
+                signalStrengthDbm = signalStrengthDbm?.toLong() ?: 0L,
+                macOrBssid = cleanMac.orEmpty(),
+                notes = notes,
+                createdAt = null,
+                updatedAt = null,
+                measuredPeakMagnitudeUt = peakMagnitudeUt,
+                measuredSignalStrengthDbm = signalStrengthDbm,
+                measuredMacOrBssid = cleanMac,
+                createdAtEpochMs = createdAtEpochMs,
+                updatedAtEpochMs = updatedAtEpochMs
+            )
+        }
+    }
+}
 
 enum class ScannerFilterMode(val label: String, val subtitle: String) {
     OMNI_ELECTRONICS("Omni-Detector (All)", "Simultaneous Electronic Signatures, Camera Glint, IR & Shape Profiles"),
@@ -80,15 +237,37 @@ enum class AiDetectionTargetFilter(val label: String, val description: String) {
 }
 
 enum class AiScanCadenceMode(val label: String, val intervalMs: Long, val useFastModel: Boolean) {
-    TURBO_REALTIME("Fast Live (2.5s)", 2500L, false),
-    BALANCED_LIVE("Balanced Live (3.5s)", 3500L, false),
-    DEEP_INSPECTION("Deep Audit (6.0s)", 6000L, false),
-    MANUAL_ONLY("Manual Only", 0L, false)
+    ECO_BATTERY("Eco Battery (6.0s)", 6000L, true),
+    BALANCED_LIVE("Balanced Live (3.5s)", 3500L, true),
+    RAPID_SWEEP("Rapid Sweep (2.0s)", 2000L, true),
+    MANUAL_DEEP("Manual Deep", 0L, false);
+
+    companion object {
+        @Deprecated("Use RAPID_SWEEP", ReplaceWith("RAPID_SWEEP"))
+        val TURBO_REALTIME: AiScanCadenceMode = RAPID_SWEEP
+
+        @Deprecated("Use ECO_BATTERY", ReplaceWith("ECO_BATTERY"))
+        val DEEP_INSPECTION: AiScanCadenceMode = ECO_BATTERY
+
+        @Deprecated("Use MANUAL_DEEP", ReplaceWith("MANUAL_DEEP"))
+        val MANUAL_ONLY: AiScanCadenceMode = MANUAL_DEEP
+
+        fun fromCodeOrDefault(
+            raw: String?,
+            default: AiScanCadenceMode = BALANCED_LIVE
+        ): AiScanCadenceMode = when (raw?.trim()?.uppercaseUs()) {
+            "ECO_BATTERY", "DEEP_INSPECTION" -> ECO_BATTERY
+            "BALANCED_LIVE" -> BALANCED_LIVE
+            "RAPID_SWEEP", "TURBO_REALTIME" -> RAPID_SWEEP
+            "MANUAL_DEEP", "MANUAL_ONLY" -> MANUAL_DEEP
+            else -> default
+        }
+    }
 }
 
 enum class AiModelPrecisionMode(val label: String, val subtitle: String) {
     GEMINI_FLASH_DEEP("High Precision (Flash 3.8)", "Best camera & lens recognition accuracy with lowest false positives"),
-    AUTO_HYBRID("Auto Hybrid", "High-precision Flash 3.8 for manual locks and active scans"),
+    AUTO_HYBRID("Auto Hybrid", "Fast Lite for continuous live sweeps; high-precision Flash 3.8 for manual deep scans"),
     GEMINI_LITE_TURBO("Fast Lite (3.5 Lite)", "Lowest latency quick sweeps on slower connections")
 }
 
@@ -112,7 +291,7 @@ data class AiDetectorSettings(
     val maxLabelsOnScreen: Int = 5,
     val detectionWindowDurationSec: Float = 8.0f,
     val keepWindowsUntilCleared: Boolean = false,
-    val aiModelMode: AiModelPrecisionMode = AiModelPrecisionMode.GEMINI_FLASH_DEEP,
+    val aiModelMode: AiModelPrecisionMode = AiModelPrecisionMode.AUTO_HYBRID,
     val boxStyle: AiBoundingBoxStyle = AiBoundingBoxStyle.CORNER_BRACKETS,
     val boxFillOpacity: Float = 0.12f,
     val labelDensity: AiLabelDensity = AiLabelDensity.STANDARD,

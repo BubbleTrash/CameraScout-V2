@@ -15,8 +15,16 @@
         },
         "detectionType": {
           "type": "string",
-          "enum": ["OPTICAL_IR", "LENS_REFLECTION", "AI_OBJECT", "MAGNETIC_RF", "NETWORK_SIGNAL"],
-          "description": "Category of the sensor or scanner that triggered the detection."
+          "enum": [
+            "OPTICAL_IR",
+            "LENS_GLINT",
+            "MAGNETIC_EMF",
+            "RF_WIRELESS",
+            "AI_VISION",
+            "PROXIMITY_SONAR",
+            "MANUAL_INSPECTION"
+          ],
+          "description": "Canonical category of the sensor or scanner that triggered the detection."
         },
         "threatLevel": {
           "type": "string",
@@ -45,16 +53,16 @@
           "description": "Confidence percentage from 0 to 100."
         },
         "peakMagnitudeUt": {
-          "type": "number",
-          "description": "Peak magnetic/RF field reading in microteslas."
+          "type": ["number", "null"],
+          "description": "Optional peak magnetic field reading in microteslas (null when not measured by this modality)."
         },
         "signalStrengthDbm": {
-          "type": "integer",
-          "description": "Signal strength in dBm for Wi-Fi or Bluetooth transmitters."
+          "type": ["integer", "null"],
+          "description": "Optional signal strength in dBm for Wi-Fi or Bluetooth transmitters (null for non-RF modalities)."
         },
         "macOrBssid": {
-          "type": "string",
-          "description": "MAC address, BSSID, or hardware identifier if applicable."
+          "type": ["string", "null"],
+          "description": "Optional MAC address, BSSID, or hardware identifier (null when not applicable)."
         },
         "notes": {
           "type": "string",
@@ -81,9 +89,6 @@
         "sensorSummary",
         "aiAnalysis",
         "confidenceScore",
-        "peakMagnitudeUt",
-        "signalStrengthDbm",
-        "macOrBssid",
         "notes",
         "createdAt",
         "updatedAt"
@@ -98,7 +103,15 @@
         "name": { "type": "string", "description": "Custom device profile name." },
         "category": {
           "type": "string",
-          "enum": ["HIDDEN_CAMERA", "LISTENING_DEVICE", "TRACKER_RF_BUG", "CONSUMER_ELECTRONICS", "NETWORK_INFRASTRUCTURE", "SMART_HOME_SENSOR"]
+          "enum": [
+            "SECURITY_CAMERA",
+            "HIDDEN_CAMERA",
+            "LISTENING_DEVICE",
+            "TRACKER_RF_BUG",
+            "CONSUMER_ELECTRONICS",
+            "NETWORK_INFRASTRUCTURE",
+            "SMART_HOME_SENSOR"
+          ]
         },
         "threatLevel": {
           "type": "string",
@@ -109,7 +122,12 @@
         "glintCameraLook": { "type": "string" },
         "shapeGeometry": {
           "type": "string",
-          "enum": ["CIRCULAR_APERTURE_DOME", "COMPACT_RECT_BLOCK", "WIDE_GRILLE_HOUSING", "VERTICAL_WALL_PLATE"]
+          "enum": [
+            "CIRCULAR_APERTURE_DOME",
+            "COMPACT_RECT_BLOCK",
+            "WIDE_GRILLE_HOUSING",
+            "VERTICAL_WALL_PLATE"
+          ]
         },
         "aspectRatioMin": { "type": "number" },
         "aspectRatioMax": { "type": "number" },

@@ -29,4 +29,37 @@ class LocaleFormattersTest {
             Locale.setDefault(original)
         }
     }
+
+    @Test
+    fun uppercaseUsLowercaseUsAndNumericFormatters_areInvariantUnderTurkishAndAzerbaijaniLocales() {
+        val original = Locale.getDefault()
+        try {
+            listOf(
+                Locale.forLanguageTag("tr-TR"),
+                Locale.forLanguageTag("az-AZ"),
+                Locale.GERMANY,
+                Locale.US
+            ).forEach { locale ->
+                Locale.setDefault(locale)
+
+                assertEquals("I", "i".uppercaseUs())
+                assertEquals("i", "I".lowercaseUs())
+                assertEquals("OPTICAL_IR", "optical_ir".uppercaseUs())
+                assertEquals("CRITICAL", "critical".uppercaseUs())
+                assertEquals("HIGH", "high".uppercaseUs())
+                assertEquals("WIFI_BSSID", "wifi_bssid".uppercaseUs())
+
+                assertEquals("ir_thermal", "IR_THERMAL".lowercaseUs())
+                assertEquals("critical", "CRITICAL".lowercaseUs())
+                assertEquals("hidden_camera", "HIDDEN_CAMERA".lowercaseUs())
+                assertEquals("active_ir", "ACTIVE_IR".lowercaseUs())
+
+                assertEquals("12.5", 12.5f.formatUs(1))
+                assertEquals("0.75", 0.75.formatUs(2))
+                assertEquals("A5", 0xA5.toByte().formatHexUs())
+            }
+        } finally {
+            Locale.setDefault(original)
+        }
+    }
 }

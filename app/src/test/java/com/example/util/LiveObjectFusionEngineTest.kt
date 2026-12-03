@@ -243,4 +243,83 @@ class LiveObjectFusionEngineTest {
             Locale.setDefault(original)
         }
     }
+
+    @Test
+    fun corroboratesHighThreatRfAtBaselineMagneticsAndFiltersConcealmentHostsStrictly() {
+        val now = 50_000L
+        val hikCam = AiRecognizedDevice(
+            objectName = "Dome Security Camera",
+            concealmentHost = "Hallway Ceiling",
+            deviceCategory = "SECURITY_CAMERA",
+            threatLevel = "HIGH",
+            confidence = 84,
+            explanation = "Ceiling dome lens",
+            mitigationStep = "Inspect",
+            boxCenterX = 0.5f,
+            boxCenterY = 0.5f,
+            detectedAtUptimeMs = now
+        )
+        val hikRf = com.example.data.model.WirelessSignalItem(
+            id = "WIFI:C0:56:E3:11:22:33",
+            nameOrSsid = "HikCam_01",
+            bssidOrMac = "C0:56:E3:11:22:33",
+            rssiDbm = -46,
+            frequencyMhz = 2437,
+            protocol = "Wi-Fi 2.4GHz",
+            vendorHint = "Hikvision Digital Technology",
+            isHiddenSsid = false,
+            threatLevel = "CRITICAL",
+            riskReason = "High-proximity IP camera"
+        )
+        val fused = MultiModalFusionEngine().fuse(
+            aiDetections = listOf(hikCam),
+            motionAnchors = emptyList(),
+            opticalHotspots = emptyList(),
+            sensorSnapshot = SensorSnapshot(magnitudeUt = 44f, baselineUt = 42f, deltaUt = 2f),
+            wirelessSignals = listOf(hikRf),
+            settings = AiDetectorSettings(targetFilter = AiDetectionTargetFilter.CAMERAS_AND_BUGS_ONLY),
+            activeSignatures = DeviceSignatureCatalog.defaultSignatures,
+            nowUptimeMs = now
+        )
+        assertEquals(1, fused.size)
+        assertTrue(
+            "RF corroboration must populate electronicSignature even at baseline magnetics (was ${fused.first().electronicSignature})",
+            fused.first().electronicSignature.contains("Hikvision", ignoreCase = true)
+        )
+        assertEquals("RF corroboration should boost camera confidence (+3)", 87, fused.first().confidence)
+
+        // CONCEALMENT_HOSTS filter keeps smoke detector host but rejects plain benign TV in "Living Room"
+        val smokeHost = AiRecognizedDevice(
+            objectName = "Ceiling Smoke Detector",
+            concealmentHost = "Bedroom Ceiling",
+            deviceCategory = "SMART_HOME_SENSOR",
+            threatLevel = "LOW",
+            confidence = 82,
+            explanation = "Standard fixture",
+            mitigationStep = "Inspect grille",
+            detectedAtUptimeMs = now
+        )
+        val benignTv = AiRecognizedDevice(
+            objectName = "Flatscreen Television",
+            concealmentHost = "Living Room",
+            deviceCategory = "CONSUMER_ELECTRONICS",
+            threatLevel = "LOW",
+            confidence = 92,
+            explanation = "Ordinary TV",
+            mitigationStep = "None",
+            detectedAtUptimeMs = now
+        )
+        val filtered = LiveObjectFusionEngine.fuse(
+            geminiRawList = listOf(smokeHost, benignTv),
+            mlKitList = emptyList(),
+            hotspots = emptyList(),
+            magSnap = SensorSnapshot(),
+            wirelessSignals = emptyList(),
+            settings = AiDetectorSettings(targetFilter = AiDetectionTargetFilter.CONCEALMENT_HOSTS, minConfidencePercent = 60),
+            activeSignatures = emptyList(),
+            nowUptimeMs = now
+        )
+        assertEquals(1, filtered.size)
+        assertEquals("Ceiling Smoke Detector", filtered.first().objectName)
+    }
 }

@@ -22,8 +22,20 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isNumber(val) {
+      return val is int || val is float;
+    }
+
     function isValidDetectionType(val) {
-      return val is string && val in ['OPTICAL_IR', 'LENS_REFLECTION', 'AI_OBJECT', 'MAGNETIC_RF', 'NETWORK_SIGNAL', 'PROXIMITY_SONAR'];
+      return val is string && val in [
+        'OPTICAL_IR',
+        'LENS_GLINT',
+        'MAGNETIC_EMF',
+        'RF_WIRELESS',
+        'AI_VISION',
+        'PROXIMITY_SONAR',
+        'MANUAL_INSPECTION'
+      ];
     }
 
     function isValidThreatLevel(val) {
@@ -32,6 +44,24 @@ service cloud.firestore {
 
     function isValidStatus(val) {
       return val is string && val in ['ACTIVE', 'RESOLVED', 'FALSE_POSITIVE'];
+    }
+
+    function isValidOptionalPeakMagnitudeUt(data) {
+      return !('peakMagnitudeUt' in data) ||
+             data.peakMagnitudeUt == null ||
+             (isNumber(data.peakMagnitudeUt) && data.peakMagnitudeUt >= 0 && data.peakMagnitudeUt <= 100000);
+    }
+
+    function isValidOptionalSignalStrengthDbm(data) {
+      return !('signalStrengthDbm' in data) ||
+             data.signalStrengthDbm == null ||
+             (data.signalStrengthDbm is int && data.signalStrengthDbm >= -150 && data.signalStrengthDbm <= 50);
+    }
+
+    function isValidOptionalMacOrBssid(data) {
+      return !('macOrBssid' in data) ||
+             data.macOrBssid == null ||
+             (data.macOrBssid is string && data.macOrBssid.size() <= 100);
     }
 
     function isValidScanLog(data) {
@@ -44,9 +74,9 @@ service cloud.firestore {
              data.sensorSummary is string && data.sensorSummary.size() <= 500 &&
              data.aiAnalysis is string && data.aiAnalysis.size() <= 2500 &&
              data.confidenceScore is int && data.confidenceScore >= 0 && data.confidenceScore <= 100 &&
-             (data.peakMagnitudeUt is int || data.peakMagnitudeUt is float) && data.peakMagnitudeUt >= 0 && data.peakMagnitudeUt <= 100000 &&
-             data.signalStrengthDbm is int && data.signalStrengthDbm >= -150 && data.signalStrengthDbm <= 50 &&
-             data.macOrBssid is string && data.macOrBssid.size() <= 100 &&
+             isValidOptionalPeakMagnitudeUt(data) &&
+             isValidOptionalSignalStrengthDbm(data) &&
+             isValidOptionalMacOrBssid(data) &&
              data.notes is string && data.notes.size() <= 2000 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -54,7 +84,7 @@ service cloud.firestore {
 
     match /users/{userId}/scan_logs/{logId} {
       allow get: if isSignedIn() && request.auth.uid == userId && isValidId(userId) && isValidId(logId);
-      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId && isValidId(userId);
 
       allow create: if isSignedIn() &&
                        request.auth.uid == userId &&
@@ -63,8 +93,7 @@ service cloud.firestore {
                        incoming().keys().hasAll([
                          'userId', 'title', 'detectionType', 'threatLevel', 'status',
                          'roomLocation', 'sensorSummary', 'aiAnalysis', 'confidenceScore',
-                         'peakMagnitudeUt', 'signalStrengthDbm', 'macOrBssid', 'notes',
-                         'createdAt', 'updatedAt'
+                         'notes', 'createdAt', 'updatedAt'
                        ]) &&
                        incoming().keys().hasOnly([
                          'userId', 'title', 'detectionType', 'threatLevel', 'status',
@@ -81,6 +110,7 @@ service cloud.firestore {
                        isValidScanLog(incoming()) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
+                       incoming().detectionType == existing().detectionType &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'title', 'threatLevel', 'status', 'roomLocation', 'notes', 'aiAnalysis', 'updatedAt'
                        ]);
@@ -103,10 +133,6 @@ service cloud.firestore {
       return val is string && val in [
         'CIRCULAR_APERTURE_DOME', 'COMPACT_RECT_BLOCK', 'WIDE_GRILLE_HOUSING', 'VERTICAL_WALL_PLATE'
       ];
-    }
-
-    function isNumber(val) {
-      return val is int || val is float;
     }
 
     function isValidCustomDeviceSignature(data) {
@@ -136,7 +162,7 @@ service cloud.firestore {
 
     match /users/{userId}/custom_device_signatures/{signatureId} {
       allow get: if isSignedIn() && request.auth.uid == userId && isValidId(userId) && isValidId(signatureId);
-      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId && isValidId(userId);
 
       allow create: if isSignedIn() &&
                        request.auth.uid == userId &&

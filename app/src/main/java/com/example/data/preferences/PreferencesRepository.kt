@@ -1,8 +1,12 @@
 package com.example.data.preferences
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -13,10 +17,20 @@ import com.example.data.model.AiDetectorSettings
 import com.example.data.model.AiLabelDensity
 import com.example.data.model.AiModelPrecisionMode
 import com.example.data.model.AiScanCadenceMode
+import com.example.util.uppercaseUs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import java.io.IOException
 
-private val Context.dataStore by preferencesDataStore(name = "camera_scout_prefs")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = PreferencesRepository.DATASTORE_NAME,
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 enum class ThemeMode(val label: String) {
     TACTICAL_DARK("Tactical Dark"),
@@ -32,11 +46,15 @@ data class UserPreferences(
     val proximitySensitivity: Float = 0.60f,
     val audioGeigerEnabled: Boolean = true,
     val hapticFeedbackEnabled: Boolean = true,
-    val defaultRoomName: String = "Master Suite",
-    val hasCompletedOnboarding: Boolean = false
+    val defaultRoomName: String = PreferencesRepository.DEFAULT_ROOM_NAME,
+    val hasCompletedOnboarding: Boolean = false,
+    val covertBrightness: Float = PreferencesRepository.DEFAULT_COVERT_BRIGHTNESS
 )
 
-class PreferencesRepository(private val context: Context) {
+class PreferencesRepository(
+    private val dataStore: DataStore<Preferences>
+) {
+    constructor(context: Context) : this(context.applicationContext.dataStore)
 
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -48,6 +66,7 @@ class PreferencesRepository(private val context: Context) {
         val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
         val DEFAULT_ROOM = stringPreferencesKey("default_room")
         val HAS_COMPLETED_ONBOARDING = booleanPreferencesKey("has_completed_onboarding")
+        val COVERT_BRIGHTNESS = floatPreferencesKey("covert_brightness")
 
         // Persisted AI Camera Identifier Settings (v2 keys migrate upgraded installs to high-precision defaults)
         val AI_CONTINUOUS_LIVE = booleanPreferencesKey("ai_continuous_live")
@@ -74,39 +93,48 @@ class PreferencesRepository(private val context: Context) {
         val AI_AUTO_LOG_CRITICAL = booleanPreferencesKey("ai_auto_log_critical")
     }
 
-    val preferencesFlow: Flow<UserPreferences> = context.applicationContext.dataStore.data.map { prefs ->
-        val modeStr = prefs[Keys.THEME_MODE] ?: ThemeMode.TACTICAL_DARK.name
-        val themeMode = try {
-            ThemeMode.valueOf(modeStr)
-        } catch (e: Exception) {
-            ThemeMode.TACTICAL_DARK
+    private val safeDataFlow: Flow<Preferences> = dataStore.data.catch { error ->
+        if (error is IOException) {
+            emit(emptyPreferences())
+        } else {
+            throw error
         }
+    }
+
+    val preferencesFlow: Flow<UserPreferences> = safeDataFlow.map { prefs ->
+        val themeMode = parseEnumOrDefault(prefs[Keys.THEME_MODE], ThemeMode.TACTICAL_DARK)
+        val rawRoom = prefs[Keys.DEFAULT_ROOM]
+        val validRoom = sanitizeRoomNameOrNull(rawRoom) ?: DEFAULT_ROOM_NAME
         UserPreferences(
             themeMode = themeMode,
-            irSensitivity = (prefs[Keys.IR_SENSITIVITY] ?: 0.30f).coerceIn(0f, 1f),
-            glintThreshold = (prefs[Keys.GLINT_THRESHOLD] ?: 0.30f).coerceIn(0f, 1f),
-            magneticAlertThresholdUt = prefs[Keys.MAG_THRESHOLD] ?: 85.0f,
-            proximitySensitivity = (prefs[Keys.PROXIMITY_SENSITIVITY] ?: 0.60f).coerceIn(0.15f, 1.0f),
+            irSensitivity = (prefs[Keys.IR_SENSITIVITY] ?: 0.30f).coerceFiniteIn(0f, 1f, 0.30f),
+            glintThreshold = (prefs[Keys.GLINT_THRESHOLD] ?: 0.30f).coerceFiniteIn(0f, 1f, 0.30f),
+            magneticAlertThresholdUt = (prefs[Keys.MAG_THRESHOLD] ?: 85.0f).coerceFiniteIn(50f, 300f, 85.0f),
+            proximitySensitivity = (prefs[Keys.PROXIMITY_SENSITIVITY] ?: 0.60f).coerceFiniteIn(0.15f, 1.0f, 0.60f),
             audioGeigerEnabled = prefs[Keys.AUDIO_GEIGER] ?: true,
             hapticFeedbackEnabled = prefs[Keys.HAPTIC_FEEDBACK] ?: true,
-            defaultRoomName = prefs[Keys.DEFAULT_ROOM] ?: "Master Suite",
-            hasCompletedOnboarding = prefs[Keys.HAS_COMPLETED_ONBOARDING] ?: false
+            defaultRoomName = validRoom,
+            hasCompletedOnboarding = prefs[Keys.HAS_COMPLETED_ONBOARDING] ?: false,
+            covertBrightness = (prefs[Keys.COVERT_BRIGHTNESS] ?: DEFAULT_COVERT_BRIGHTNESS)
+                .coerceFiniteIn(MIN_COVERT_BRIGHTNESS, MAX_COVERT_BRIGHTNESS, DEFAULT_COVERT_BRIGHTNESS)
         )
     }
 
-    val aiDetectorSettingsFlow: Flow<AiDetectorSettings> = context.applicationContext.dataStore.data.map { prefs ->
+    val aiDetectorSettingsFlow: Flow<AiDetectorSettings> = safeDataFlow.map { prefs ->
         val defaults = AiDetectorSettings()
         AiDetectorSettings(
             isContinuousLiveEnabled = prefs[Keys.AI_CONTINUOUS_LIVE] ?: defaults.isContinuousLiveEnabled,
             minConfidencePercent = (prefs[Keys.AI_MIN_CONFIDENCE] ?: defaults.minConfidencePercent).coerceIn(30, 90),
             targetFilter = parseEnumOrDefault(prefs[Keys.AI_TARGET_FILTER], defaults.targetFilter),
-            cadenceMode = parseEnumOrDefault(prefs[Keys.AI_CADENCE_MODE], defaults.cadenceMode),
+            cadenceMode = AiScanCadenceMode.fromCodeOrDefault(prefs[Keys.AI_CADENCE_MODE], defaults.cadenceMode),
             maxLabelsOnScreen = (prefs[Keys.AI_MAX_LABELS] ?: defaults.maxLabelsOnScreen).coerceIn(3, 10),
-            detectionWindowDurationSec = (prefs[Keys.AI_WINDOW_DURATION_SEC] ?: defaults.detectionWindowDurationSec).coerceIn(2f, 30f),
+            detectionWindowDurationSec = (prefs[Keys.AI_WINDOW_DURATION_SEC] ?: defaults.detectionWindowDurationSec)
+                .coerceFiniteIn(2f, 30f, defaults.detectionWindowDurationSec),
             keepWindowsUntilCleared = prefs[Keys.AI_KEEP_UNTIL_CLEARED] ?: defaults.keepWindowsUntilCleared,
             aiModelMode = parseEnumOrDefault(prefs[Keys.AI_MODEL_MODE], defaults.aiModelMode),
             boxStyle = parseEnumOrDefault(prefs[Keys.AI_BOX_STYLE], defaults.boxStyle),
-            boxFillOpacity = (prefs[Keys.AI_BOX_OPACITY] ?: defaults.boxFillOpacity).coerceIn(0f, 0.35f),
+            boxFillOpacity = (prefs[Keys.AI_BOX_OPACITY] ?: defaults.boxFillOpacity)
+                .coerceFiniteIn(0f, 0.35f, defaults.boxFillOpacity),
             labelDensity = parseEnumOrDefault(prefs[Keys.AI_LABEL_DENSITY], defaults.labelDensity),
             enableSignatureDbMatching = prefs[Keys.AI_DB_MATCHING] ?: defaults.enableSignatureDbMatching,
             showDatabaseMatchOnLabel = prefs[Keys.AI_SHOW_DB_MATCH] ?: defaults.showDatabaseMatchOnLabel,
@@ -123,17 +151,17 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun saveAiDetectorSettings(settings: AiDetectorSettings) {
-        context.applicationContext.dataStore.edit { prefs ->
+        dataStore.edit { prefs ->
             prefs[Keys.AI_CONTINUOUS_LIVE] = settings.isContinuousLiveEnabled
             prefs[Keys.AI_MIN_CONFIDENCE] = settings.minConfidencePercent.coerceIn(30, 90)
             prefs[Keys.AI_TARGET_FILTER] = settings.targetFilter.name
             prefs[Keys.AI_CADENCE_MODE] = settings.cadenceMode.name
             prefs[Keys.AI_MAX_LABELS] = settings.maxLabelsOnScreen.coerceIn(3, 10)
-            prefs[Keys.AI_WINDOW_DURATION_SEC] = settings.detectionWindowDurationSec.coerceIn(2f, 30f)
+            prefs[Keys.AI_WINDOW_DURATION_SEC] = settings.detectionWindowDurationSec.coerceFiniteIn(2f, 30f, 8.0f)
             prefs[Keys.AI_KEEP_UNTIL_CLEARED] = settings.keepWindowsUntilCleared
             prefs[Keys.AI_MODEL_MODE] = settings.aiModelMode.name
             prefs[Keys.AI_BOX_STYLE] = settings.boxStyle.name
-            prefs[Keys.AI_BOX_OPACITY] = settings.boxFillOpacity.coerceIn(0f, 0.35f)
+            prefs[Keys.AI_BOX_OPACITY] = settings.boxFillOpacity.coerceFiniteIn(0f, 0.35f, 0.12f)
             prefs[Keys.AI_LABEL_DENSITY] = settings.labelDensity.name
             prefs[Keys.AI_DB_MATCHING] = settings.enableSignatureDbMatching
             prefs[Keys.AI_SHOW_DB_MATCH] = settings.showDatabaseMatchOnLabel
@@ -149,50 +177,116 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun resetAiDetectorSettings() {
+        saveAiDetectorSettings(AiDetectorSettings())
+    }
+
     suspend fun setThemeMode(mode: ThemeMode) {
-        context.applicationContext.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+        dataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
     suspend fun setIrSensitivity(value: Float) {
-        context.applicationContext.dataStore.edit { it[Keys.IR_SENSITIVITY] = value.coerceIn(0.0f, 1.0f) }
+        dataStore.edit { it[Keys.IR_SENSITIVITY] = value.coerceFiniteIn(0.0f, 1.0f, 0.30f) }
     }
 
     suspend fun setGlintThreshold(value: Float) {
-        context.applicationContext.dataStore.edit { it[Keys.GLINT_THRESHOLD] = value.coerceIn(0.0f, 1.0f) }
+        dataStore.edit { it[Keys.GLINT_THRESHOLD] = value.coerceFiniteIn(0.0f, 1.0f, 0.30f) }
     }
 
     suspend fun setMagneticThreshold(value: Float) {
-        context.applicationContext.dataStore.edit { it[Keys.MAG_THRESHOLD] = value.coerceIn(50f, 300f) }
+        dataStore.edit { it[Keys.MAG_THRESHOLD] = value.coerceFiniteIn(50f, 300f, 85.0f) }
     }
 
     suspend fun setProximitySensitivity(value: Float) {
-        context.applicationContext.dataStore.edit {
-            it[Keys.PROXIMITY_SENSITIVITY] = value.coerceIn(0.15f, 1.0f)
+        dataStore.edit {
+            it[Keys.PROXIMITY_SENSITIVITY] = value.coerceFiniteIn(0.15f, 1.0f, 0.60f)
+        }
+    }
+
+    suspend fun setCovertBrightness(value: Float) {
+        dataStore.edit {
+            it[Keys.COVERT_BRIGHTNESS] = value.coerceFiniteIn(
+                MIN_COVERT_BRIGHTNESS,
+                MAX_COVERT_BRIGHTNESS,
+                DEFAULT_COVERT_BRIGHTNESS
+            )
         }
     }
 
     suspend fun setAudioGeigerEnabled(enabled: Boolean) {
-        context.applicationContext.dataStore.edit { it[Keys.AUDIO_GEIGER] = enabled }
+        dataStore.edit { it[Keys.AUDIO_GEIGER] = enabled }
     }
 
     suspend fun setHapticFeedbackEnabled(enabled: Boolean) {
-        context.applicationContext.dataStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
+        dataStore.edit { it[Keys.HAPTIC_FEEDBACK] = enabled }
     }
 
-    suspend fun setDefaultRoomName(room: String) {
-        context.applicationContext.dataStore.edit { it[Keys.DEFAULT_ROOM] = room.take(80) }
+    /**
+     * Validates and persists [room]. Blank or whitespace-only room names are rejected (retaining
+     * the existing persisted value) and return `false`. Valid names are trimmed and bounded to 80 chars.
+     */
+    suspend fun setDefaultRoomName(room: String): Boolean {
+        val sanitized = sanitizeRoomNameOrNull(room) ?: return false
+        dataStore.edit { it[Keys.DEFAULT_ROOM] = sanitized }
+        return true
     }
 
     suspend fun setHasCompletedOnboarding(completed: Boolean) {
-        context.applicationContext.dataStore.edit { it[Keys.HAS_COMPLETED_ONBOARDING] = completed }
+        dataStore.edit { it[Keys.HAS_COMPLETED_ONBOARDING] = completed }
+    }
+
+    private fun Float.coerceFiniteIn(min: Float, max: Float, fallback: Float): Float {
+        return if (isNaN() || isInfinite()) fallback else coerceIn(min, max)
     }
 
     private inline fun <reified T : Enum<T>> parseEnumOrDefault(raw: String?, fallback: T): T {
         if (raw.isNullOrBlank()) return fallback
         return try {
-            enumValueOf<T>(raw)
+            enumValueOf<T>(raw.trim().uppercaseUs())
         } catch (_: Exception) {
             fallback
+        }
+    }
+
+    companion object {
+        const val DATASTORE_NAME: String = "camera_scout_prefs"
+        const val DEFAULT_ROOM_NAME: String = "Master Suite"
+        const val DEFAULT_COVERT_BRIGHTNESS: Float = 0.08f
+        const val MIN_COVERT_BRIGHTNESS: Float = 0.02f
+        const val MAX_COVERT_BRIGHTNESS: Float = 0.15f
+
+        fun sanitizeRoomNameOrNull(raw: String?): String? {
+            val trimmed = raw?.trim().orEmpty()
+            return if (trimmed.isEmpty()) null else trimmed.take(80)
+        }
+    }
+}
+
+/**
+ * Coalesces rapid slider/text preference edits so continuous drag gestures write once after settling.
+ */
+class DebouncedPreferenceWriter(
+    private val scope: CoroutineScope,
+    private val debounceMs: Long = 200L,
+    private val context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext
+) {
+    private val lock = Any()
+    private val jobs = mutableMapOf<String, Job>()
+
+    fun submit(key: String, block: suspend () -> Unit) {
+        synchronized(lock) {
+            jobs[key]?.cancel()
+            jobs[key] = scope.launch(context) {
+                if (debounceMs > 0L) delay(debounceMs)
+                block()
+            }
+        }
+    }
+
+    fun cancelAll() {
+        synchronized(lock) {
+            jobs.values.forEach { it.cancel() }
+            jobs.clear()
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.example.util
 
 import androidx.camera.core.ImageProxy
+import com.example.data.ai.OpticalFrame
 import com.example.data.model.AiRecognizedDevice
 import com.example.data.model.OpticalAnomalyPoint
 import kotlin.math.abs
@@ -10,15 +11,23 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Shared pure-Kotlin real-time computer vision engine operating on CameraX YUV_420_888 frames with
- * accurate sensor-rotation + `PreviewView.ScaleType.FILL_CENTER` viewport coordinate mapping.
+ * Shared pure-Kotlin real-time computer vision engine operating on YUV_420_888 frames (both
+ * CameraX [ImageProxy] and pure-Kotlin [OpticalFrame]) with accurate sensor-rotation +
+ * `PreviewView.ScaleType.FILL_CENTER` viewport coordinate mapping.
  *
- * Combines:
- * 1. Fine-stride Multi-Plane (Y + U/V) Specular Camera Lens Glint & 850nm/940nm Near-IR Pinpoint
- *    Detector (works in both lit rooms and dark scenes while rejecting walls and ceiling lamps).
- * 2. Lightweight 30 FPS spatial motion anchor (`OmniShapeTracker`) used strictly by
- *    [LiveObjectFusionEngine] to gently smooth AI-verified bounding boxes (never emitted as
- *    standalone unverified device detections).
+ * M4 physics upgrades:
+ * 1. **Independent IR vs Glint sensitivity channels**: `irSensitivity` exclusively controls
+ *    Near-IR (`IR_SIGNAL`) thresholds and suppression; `glintThreshold` exclusively controls
+ *    specular dark-pocket lens glint (`CAMERA_GLINT`) thresholds and suppression.
+ * 2. **Peak-first + unsaturated 2–4 px halo UV chroma sampling**: Refines to the exact local luma
+ *    peak first, then inspects unsaturated surrounding `2..4 px` halo pixels so clipped `Y = 255`
+ *    850 nm IR LEDs (whose core saturates to neutral white `U = V = 128`) are reliably identified
+ *    by their Bayer violet/magenta optical halo while flat magenta posters and `40×40` white lamps
+ *    are rejected.
+ * 3. **Adaptive dark-scene 940 nm IR path**: Detects dim `Y ≈ 108` 940 nm LEDs in dark rooms
+ *    (`sceneMeanLuma <= 55`) with strict pinpoint isolation.
+ * 4. **Honest unknown monocular distance**: Never fabricates `1.6f * cameraZoomRatio` ranges
+ *    (`estimatedRangeMeters = 0f`).
  */
 object RealTimeVisionAnalyzer {
 
@@ -91,15 +100,63 @@ object RealTimeVisionAnalyzer {
     }
 
     /**
-     * Analyzes all 3 YUV_420_888 planes (Y luminance + U/V chrominance) at fine pixel stride using
-     * an 8-direction ring isolation filter + Near-IR violet/magenta Bayer chroma shift detector +
-     * dark lens-barrel pocket verification.
-     *
-     * Fixes two major historical issues:
-     * - Works in normally lit rooms (no longer shuts off when pointing at a camera on a white wall).
-     * - Scans at fine stride (~3–6px instead of ~25–40px) so 3–8px security-camera IR LED dots and
-     *   lens pinpoints are never skipped between grid lines, while rejecting wide ceiling lamps and
-     *   plain painted wall glare.
+     * Pure-Kotlin Near-IR (850nm/940nm) and specular dark-pocket lens glint analyzer operating on
+     * a detached [OpticalFrame].
+     */
+    fun analyzeOpticalFrame(
+        frame: OpticalFrame,
+        irSensitivity: Float,
+        glintThreshold: Float,
+        isReflectionMode: Boolean = false,
+        cameraZoomRatio: Float = 1.0f,
+        viewportAspectRatio: Float = 0f
+    ): List<OpticalAnomalyPoint> {
+        val width = frame.width
+        val height = frame.height
+        if (width < 64 || height < 64 || frame.yPlane.isEmpty()) return emptyList()
+
+        val yPlane = frame.yPlane
+        val uPlane = frame.uPlane
+        val vPlane = frame.vPlane
+        val yRowStride = frame.yRowStride
+        val uvRowStride = frame.uvRowStride
+        val uvPixelStride = frame.uvPixelStride.coerceAtLeast(1)
+        val hasUv = uPlane.isNotEmpty() && vPlane.isNotEmpty() && uvRowStride > 0
+
+        return analyzePlanesInternal(
+            width = width,
+            height = height,
+            rotationDegrees = frame.rotationDegrees,
+            useFrontCamera = frame.isFrontCamera,
+            irSensitivity = irSensitivity,
+            glintThreshold = glintThreshold,
+            isReflectionMode = isReflectionMode,
+            viewportAspectRatio = viewportAspectRatio,
+            hasUvPlanes = hasUv,
+            sampleLuma = { px, py ->
+                val cx = px.coerceIn(0, width - 1)
+                val cy = py.coerceIn(0, height - 1)
+                val idx = cy * yRowStride + cx
+                if (idx in yPlane.indices) yPlane[idx].toInt() and 0xFF else 0
+            },
+            sampleU = { px, py ->
+                val uvX = px.coerceIn(0, width - 1) / 2
+                val uvY = py.coerceIn(0, height - 1) / 2
+                val idx = uvY * uvRowStride + uvX * uvPixelStride
+                if (idx in uPlane.indices) uPlane[idx].toInt() and 0xFF else 128
+            },
+            sampleV = { px, py ->
+                val uvX = px.coerceIn(0, width - 1) / 2
+                val uvY = py.coerceIn(0, height - 1) / 2
+                val idx = uvY * uvRowStride + uvX * uvPixelStride
+                if (idx in vPlane.indices) vPlane[idx].toInt() and 0xFF else 128
+            }
+        )
+    }
+
+    /**
+     * Analyzes all 3 YUV_420_888 planes of a live CameraX [ImageProxy] using the unified M4
+     * peak-first + unsaturated halo UV + dark-scene 940 nm pipeline.
      */
     fun analyzeIrAndGlintPinpoints(
         proxy: ImageProxy,
@@ -111,10 +168,6 @@ object RealTimeVisionAnalyzer {
         viewportAspectRatio: Float = 0f
     ): List<OpticalAnomalyPoint> {
         return try {
-            val activeSens = (if (isReflectionMode) glintThreshold else maxOf(irSensitivity, glintThreshold))
-                .coerceIn(0f, 1f)
-            if (activeSens <= 0.05f) return emptyList()
-
             val yPlane = proxy.planes.firstOrNull() ?: return emptyList()
             val uPlane = proxy.planes.getOrNull(1)
             val vPlane = proxy.planes.getOrNull(2)
@@ -124,222 +177,372 @@ object RealTimeVisionAnalyzer {
             val height = proxy.height
             if (width < 64 || height < 64) return emptyList()
 
-            val rowStride = yPlane.rowStride
-            val pixelStride = yPlane.pixelStride
-            val limit = yBuffer.limit()
-            val rotation = proxy.imageInfo.rotationDegrees
+            val yRowStride = yPlane.rowStride
+            val yPixelStride = yPlane.pixelStride
+            val yLimit = yBuffer.limit()
 
-            fun sampleLuma(px: Int, py: Int): Int {
-                val cx = px.coerceIn(0, width - 1)
-                val cy = py.coerceIn(0, height - 1)
-                val idx = cy * rowStride + cx * pixelStride
-                return if (idx in 0 until limit) yBuffer.get(idx).toInt() and 0xFF else 0
-            }
+            val uBuffer = uPlane?.buffer
+            val vBuffer = vPlane?.buffer
+            val uRowStride = uPlane?.rowStride ?: 0
+            val uPixelStride = uPlane?.pixelStride ?: 1
+            val vRowStride = vPlane?.rowStride ?: 0
+            val vPixelStride = vPlane?.pixelStride ?: 1
+            val uLimit = uBuffer?.limit() ?: 0
+            val vLimit = vBuffer?.limit() ?: 0
+            val hasUv = uBuffer != null && vBuffer != null && uLimit > 0 && vLimit > 0
 
-            // Near-IR (850nm/940nm) LEDs produce a distinct violet/magenta UV chroma shift
-            // (elevated U and V channels) through smartphone Bayer filters vs neutral white lights.
-            fun sampleIrChromaSignature(px: Int, py: Int): Pair<Int, Boolean> {
-                if (uPlane == null || vPlane == null) return 0 to false
-                return try {
-                    val uvX = (px.coerceIn(0, width - 1)) / 2
-                    val uvY = (py.coerceIn(0, height - 1)) / 2
-                    val uIdx = uvY * uPlane.rowStride + uvX * uPlane.pixelStride
-                    val vIdx = uvY * vPlane.rowStride + uvX * vPlane.pixelStride
-                    val uVal = if (uIdx in 0 until uPlane.buffer.limit()) uPlane.buffer.get(uIdx).toInt() and 0xFF else 128
-                    val vVal = if (vIdx in 0 until vPlane.buffer.limit()) vPlane.buffer.get(vIdx).toInt() and 0xFF else 128
-                    val uDelta = uVal - 128
-                    val vDelta = vVal - 128
-                    // True 850nm/940nm Bayer bleed shifts toward magenta/purple (+V and +U)
-                    val isNearIrMagenta = vDelta >= 7 && uDelta >= 4 && (uDelta + vDelta) >= 14
-                    val boost = if (isNearIrMagenta) ((uDelta + vDelta) / 2).coerceIn(6, 22) else 0
-                    boost to isNearIrMagenta
-                } catch (_: Exception) {
-                    0 to false
+            analyzePlanesInternal(
+                width = width,
+                height = height,
+                rotationDegrees = proxy.imageInfo.rotationDegrees,
+                useFrontCamera = useFrontCamera,
+                irSensitivity = irSensitivity,
+                glintThreshold = glintThreshold,
+                isReflectionMode = isReflectionMode,
+                viewportAspectRatio = viewportAspectRatio,
+                hasUvPlanes = hasUv,
+                sampleLuma = { px, py ->
+                    val cx = px.coerceIn(0, width - 1)
+                    val cy = py.coerceIn(0, height - 1)
+                    val idx = cy * yRowStride + cx * yPixelStride
+                    if (idx in 0 until yLimit) yBuffer.get(idx).toInt() and 0xFF else 0
+                },
+                sampleU = { px, py ->
+                    if (uBuffer == null) 128
+                    else {
+                        val uvX = px.coerceIn(0, width - 1) / 2
+                        val uvY = py.coerceIn(0, height - 1) / 2
+                        val idx = uvY * uRowStride + uvX * uPixelStride
+                        if (idx in 0 until uLimit) uBuffer.get(idx).toInt() and 0xFF else 128
+                    }
+                },
+                sampleV = { px, py ->
+                    if (vBuffer == null) 128
+                    else {
+                        val uvX = px.coerceIn(0, width - 1) / 2
+                        val uvY = py.coerceIn(0, height - 1) / 2
+                        val idx = uvY * vRowStride + uvX * vPixelStride
+                        if (idx in 0 until vLimit) vBuffer.get(idx).toInt() and 0xFF else 128
+                    }
                 }
-            }
-
-            // 1. Only reject completely clipped / blown-out whiteout frames (allow lit rooms & white walls!)
-            var globalSum = 0L
-            var globalCount = 0
-            var clippedCount = 0
-            val coarseStepX = (width / 16).coerceAtLeast(8)
-            val coarseStepY = (height / 16).coerceAtLeast(8)
-            for (y in coarseStepY until height - coarseStepY step coarseStepY) {
-                for (x in coarseStepX until width - coarseStepX step coarseStepX) {
-                    val l = sampleLuma(x, y)
-                    globalSum += l
-                    globalCount++
-                    if (l >= 242) clippedCount++
-                }
-            }
-            val sceneMeanLuma = if (globalCount > 0) (globalSum / globalCount).toInt() else 120
-            val clippedRatio = if (globalCount > 0) clippedCount.toFloat() / globalCount.toFloat() else 0f
-            if (clippedRatio > 0.65f || sceneMeanLuma > 232) {
-                return emptyList()
-            }
-
-            // 2. Fine-stride pinpoint isolation thresholds
-            val minCoreLuma = (248f - activeSens * 22f).toInt().coerceIn(224, 248)
-            val minRingContrast = (86f - activeSens * 30f).toInt().coerceIn(54, 88)
-            val minDirectionalDrop = (62f - activeSens * 22f).toInt().coerceIn(38, 64)
-            val maxAllowedOuterLuma = (minCoreLuma - minDirectionalDrop).coerceIn(120, 198)
-
-            val minDim = min(width, height)
-            val radiusOuter = (minDim * 0.036f).toInt().coerceIn(7, 22)
-            val radiusMid = (radiusOuter / 2).coerceAtLeast(3)
-            val diagOuter = (radiusOuter * 0.707f).toInt().coerceAtLeast(5)
-
-            // Fine stride (~3-6 px) so 3-8 px IR LED dots and lens glints are never stepped over
-            val step = (minDim / 96).coerceIn(2, 6)
-            val marginX = (width * 0.05f).toInt().coerceAtLeast(radiusOuter + 2)
-            val marginY = (height * 0.05f).toInt().coerceAtLeast(radiusOuter + 2)
-
-            val dirOffsets = arrayOf(
-                0 to -radiusOuter,
-                0 to radiusOuter,
-                -radiusOuter to 0,
-                radiusOuter to 0,
-                -diagOuter to -diagOuter,
-                diagOuter to -diagOuter,
-                -diagOuter to diagOuter,
-                diagOuter to diagOuter
             )
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
-            val rawCandidates = mutableListOf<OpticalAnomalyPoint>()
+    private inline fun analyzePlanesInternal(
+        width: Int,
+        height: Int,
+        rotationDegrees: Int,
+        useFrontCamera: Boolean,
+        irSensitivity: Float,
+        glintThreshold: Float,
+        isReflectionMode: Boolean,
+        viewportAspectRatio: Float,
+        hasUvPlanes: Boolean,
+        sampleLuma: (Int, Int) -> Int,
+        sampleU: (Int, Int) -> Int,
+        sampleV: (Int, Int) -> Int
+    ): List<OpticalAnomalyPoint> {
+        val irSens = irSensitivity.coerceIn(0f, 1f)
+        val glintSens = glintThreshold.coerceIn(0f, 1f)
+        val irEnabled = !isReflectionMode && irSens > 0.05f
+        val glintEnabled = glintSens > 0.05f
+        if (!irEnabled && !glintEnabled) return emptyList()
 
-            var y = marginY
-            while (y < height - marginY) {
-                var x = marginX
-                while (x < width - marginX) {
-                    val rawLuma = sampleLuma(x, y)
-                    if (rawLuma < minCoreLuma - 18) {
-                        x += step
-                        continue
+        // 1. Coarse global scene brightness & whiteout check
+        var globalSum = 0L
+        var globalCount = 0
+        var clippedCount = 0
+        val coarseStepX = (width / 16).coerceAtLeast(8)
+        val coarseStepY = (height / 16).coerceAtLeast(8)
+        var cy = coarseStepY
+        while (cy < height - coarseStepY) {
+            var cx = coarseStepX
+            while (cx < width - coarseStepX) {
+                val l = sampleLuma(cx, cy)
+                globalSum += l
+                globalCount++
+                if (l >= 242) clippedCount++
+                cx += coarseStepX
+            }
+            cy += coarseStepY
+        }
+        val sceneMeanLuma = if (globalCount > 0) (globalSum / globalCount).toInt() else 120
+        val clippedRatio = if (globalCount > 0) clippedCount.toFloat() / globalCount.toFloat() else 0f
+        if (clippedRatio > 0.65f || sceneMeanLuma > 232) {
+            return emptyList()
+        }
+
+        val isDarkScene = sceneMeanLuma <= 55
+
+        // 2. Independent IR vs Glint thresholds
+        val irMinCoreLuma = (242f - irSens * 28f).toInt().coerceIn(210, 244)
+        val irMinRingContrast = (82f - irSens * 30f).toInt().coerceIn(48, 84)
+        val irMinDirectionalDrop = (58f - irSens * 22f).toInt().coerceIn(34, 60)
+
+        // Adaptive dark-scene path for attenuated 940nm night-vision IR LEDs (Y ≈ 95..140)
+        val darkIrMinCoreLuma = (114f - irSens * 34f).toInt().coerceIn(76, 114)
+        val darkIrMinContrast = (54f - irSens * 18f).toInt().coerceIn(34, 56)
+        val darkIrMinDrop = (40f - irSens * 14f).toInt().coerceIn(24, 42)
+
+        val glintMinCoreLuma = (248f - glintSens * 24f).toInt().coerceIn(220, 248)
+        val glintMinRingContrast = (88f - glintSens * 30f).toInt().coerceIn(56, 88)
+        val glintMinDirectionalDrop = (64f - glintSens * 22f).toInt().coerceIn(40, 64)
+
+        val preFilterLuma = min(
+            if (irEnabled) {
+                if (isDarkScene) darkIrMinCoreLuma - 12 else irMinCoreLuma - 22
+            } else {
+                256
+            },
+            if (glintEnabled) glintMinCoreLuma - 12 else 256
+        ).coerceAtLeast(60)
+
+        val minDim = min(width, height)
+        val radiusOuter = (minDim * 0.032f).toInt().coerceIn(7, 22)
+        val radiusMid = min((radiusOuter / 2).coerceAtLeast(3), 8)
+        val diagOuter = (radiusOuter * 0.707f).toInt().coerceAtLeast(5)
+
+        // Fine stride (2–3 px) so 3–6 px IR LEDs and 2–4 px lens glints are never skipped
+        val step = (minDim / 240).coerceIn(2, 3)
+        val marginX = (width * 0.04f).toInt().coerceAtLeast(radiusOuter + 3)
+        val marginY = (height * 0.04f).toInt().coerceAtLeast(radiusOuter + 3)
+
+        val dirOffsets = arrayOf(
+            0 to -radiusOuter,
+            0 to radiusOuter,
+            -radiusOuter to 0,
+            radiusOuter to 0,
+            -diagOuter to -diagOuter,
+            diagOuter to -diagOuter,
+            -diagOuter to diagOuter,
+            diagOuter to diagOuter
+        )
+
+        val haloOffsets = arrayOf(
+            2 to 0, -2 to 0, 0 to 2, 0 to -2,
+            3 to 0, -3 to 0, 0 to 3, 0 to -3,
+            2 to 2, -2 to 2, 2 to -2, -2 to -2,
+            4 to 0, -4 to 0, 0 to 4, 0 to -4,
+            3 to 3, -3 to 3, 3 to -3, -3 to -3
+        )
+
+        val rawCandidates = mutableListOf<OpticalAnomalyPoint>()
+
+        var y = marginY
+        while (y < height - marginY) {
+            var x = marginX
+            while (x < width - marginX) {
+                val rawLuma = sampleLuma(x, y)
+                if (rawLuma < preFilterLuma) {
+                    x += step
+                    continue
+                }
+
+                // Step 1: Peak-first refinement within fine neighborhood BEFORE chroma sampling
+                var bestX = x
+                var bestY = y
+                var bestLuma = rawLuma
+                val searchRadius = step
+                for (dy in -searchRadius..searchRadius) {
+                    for (dx in -searchRadius..searchRadius) {
+                        if (dx == 0 && dy == 0) continue
+                        val nl = sampleLuma(x + dx, y + dy)
+                        if (nl > bestLuma) {
+                            bestLuma = nl
+                            bestX = x + dx
+                            bestY = y + dy
+                        }
                     }
+                }
 
-                    val (irBoost, isNearIrMagenta) = sampleIrChromaSignature(x, y)
-                    val effectiveCenterLuma = (rawLuma + irBoost).coerceAtMost(255)
-                    if (effectiveCenterLuma < minCoreLuma) {
-                        x += step
-                        continue
+                if (bestX < marginX || bestX >= width - marginX || bestY < marginY || bestY >= height - marginY) {
+                    x += step
+                    continue
+                }
+
+                // Measure outer 8-direction ring luma and chroma background
+                var outerSum = 0
+                var outerMax = 0
+                var outerMin = 255
+                var outerChromaSum = 0
+                for ((dx, dy) in dirOffsets) {
+                    val ox = bestX + dx
+                    val oy = bestY + dy
+                    val ol = sampleLuma(ox, oy)
+                    outerSum += ol
+                    if (ol > outerMax) outerMax = ol
+                    if (ol < outerMin) outerMin = ol
+                    if (hasUvPlanes) {
+                        val ou = (sampleU(ox, oy) - 128).coerceAtLeast(0)
+                        val ov = (sampleV(ox, oy) - 128).coerceAtLeast(0)
+                        outerChromaSum += ou + ov
                     }
+                }
+                val outerMean = outerSum / 8
+                val outerMeanChroma = outerChromaSum / 8
 
-                    // Refine to local 3x3 peak within stride neighborhood
-                    var bestX = x
-                    var bestY = y
-                    var bestLuma = rawLuma
-                    if (step >= 3) {
-                        for (dy in -1..1) {
-                            for (dx in -1..1) {
-                                if (dx == 0 && dy == 0) continue
-                                val nl = sampleLuma(x + dx * 2, y + dy * 2)
-                                if (nl > bestLuma) {
-                                    bestLuma = nl
-                                    bestX = x + dx * 2
-                                    bestY = y + dy * 2
-                                }
+                // Reject wide lamps, windows, and broad specular strips via mid-ring sharpness
+                var midBrightCount = 0
+                val midThresh = (bestLuma - max(14, (bestLuma - outerMean) / 4)).coerceAtLeast(outerMean + 20)
+                if (sampleLuma(bestX, bestY - radiusMid) >= midThresh) midBrightCount++
+                if (sampleLuma(bestX, bestY + radiusMid) >= midThresh) midBrightCount++
+                if (sampleLuma(bestX - radiusMid, bestY) >= midThresh) midBrightCount++
+                if (sampleLuma(bestX + radiusMid, bestY) >= midThresh) midBrightCount++
+                if (midBrightCount >= 2) {
+                    x += step
+                    continue
+                }
+
+                // Step 2: Evaluate Near-IR UV chroma BOTH at peak AND across unsaturated 2..4 px halo
+                // Always evaluated when UV planes exist so magenta Near-IR LEDs are never misclassified
+                // as neutral-white specular lens glints when irSensitivity is zero.
+                var isNearIrMagenta = false
+                var irChromaBoost = 0
+                if (hasUvPlanes) {
+                    val cuDelta = sampleU(bestX, bestY) - 128
+                    val cvDelta = sampleV(bestX, bestY) - 128
+                    val centerChroma = cuDelta.coerceAtLeast(0) + cvDelta.coerceAtLeast(0)
+                    val centerIsMagenta = cvDelta >= 7 && cuDelta >= 4 && centerChroma >= 14
+
+                    var haloMagentaHits = 0
+                    var bestHaloChroma = if (centerIsMagenta) centerChroma else 0
+                    for ((hxOff, hyOff) in haloOffsets) {
+                        val hx = bestX + hxOff
+                        val hy = bestY + hyOff
+                        val hl = sampleLuma(hx, hy)
+                        // Unsaturated halo ring around clipped Y=255 850nm LEDs preserves Bayer magenta
+                        if (hl in (outerMean + 12)..246) {
+                            val hu = sampleU(hx, hy) - 128
+                            val hv = sampleV(hx, hy) - 128
+                            val hChroma = hu.coerceAtLeast(0) + hv.coerceAtLeast(0)
+                            if (hv >= 7 && hu >= 4 && hChroma >= 14) {
+                                haloMagentaHits++
+                                if (hChroma > bestHaloChroma) bestHaloChroma = hChroma
                             }
                         }
                     }
 
-                    var outerSum = 0
-                    var outerMax = 0
-                    var outerMin = 255
-                    var steepDropCount = 0
+                    // Require localized chroma contrast over the outer ring (rejects flat magenta posters!)
+                    val chromaContrast = bestHaloChroma - outerMeanChroma
+                    if ((centerIsMagenta || haloMagentaHits >= 2) && chromaContrast >= 10) {
+                        isNearIrMagenta = true
+                        irChromaBoost = (chromaContrast / 2).coerceIn(6, 22)
+                    }
+                }
+
+                // Step 3: Evaluate independent IR vs Glint classification
+                var matchedKind: String? = null
+                var matchedLabel = ""
+                var matchedStrength = 0f
+
+                if (irEnabled) {
+                    val effectiveIrLuma = (bestLuma + irChromaBoost).coerceAtMost(255)
+                    val irContrast = effectiveIrLuma - outerMean
+                    var irSteepDrops = 0
+                    var darkSteepDrops = 0
                     for ((dx, dy) in dirOffsets) {
                         val ol = sampleLuma(bestX + dx, bestY + dy)
-                        outerSum += ol
-                        if (ol > outerMax) outerMax = ol
-                        if (ol < outerMin) outerMin = ol
-                        if (effectiveCenterLuma - ol >= minDirectionalDrop) {
-                            steepDropCount++
-                        }
-                    }
-                    val outerMean = outerSum / 8
-                    val ringContrast = effectiveCenterLuma - outerMean
-
-                    if (ringContrast < minRingContrast || steepDropCount < 7 || outerMax > maxAllowedOuterLuma) {
-                        x += step
-                        continue
+                        if (effectiveIrLuma - ol >= irMinDirectionalDrop) irSteepDrops++
+                        if (effectiveIrLuma - ol >= darkIrMinDrop) darkSteepDrops++
                     }
 
-                    // Reject wide lamps, windows, and chrome strips by verifying mid-ring drops sharply
-                    val midBrightCount = listOf(
-                        sampleLuma(bestX, bestY - radiusMid),
-                        sampleLuma(bestX, bestY + radiusMid),
-                        sampleLuma(bestX - radiusMid, bestY),
-                        sampleLuma(bestX + radiusMid, bestY)
-                    ).count { it >= effectiveCenterLuma - 10 }
-                    if (midBrightCount >= 2) {
-                        x += step
-                        continue
-                    }
+                    val brightIrPass = isNearIrMagenta &&
+                        effectiveIrLuma >= irMinCoreLuma &&
+                        irContrast >= irMinRingContrast &&
+                        irSteepDrops >= 7 &&
+                        outerMax <= (irMinCoreLuma - irMinDirectionalDrop).coerceIn(120, 200)
 
-                    // Strict physical signature gate:
-                    // Must either show Near-IR violet/magenta Bayer chroma OR sit inside a dark lens barrel pocket
-                    val hasDarkLensPocket = outerMin <= 84 && outerMean <= 128 && ringContrast >= max(minRingContrast, 72)
-                    val isIrEmitter = isNearIrMagenta && !isReflectionMode
-                    if (!isIrEmitter && !hasDarkLensPocket) {
-                        x += step
-                        continue
-                    }
+                    val dark940nmIrPass = isDarkScene &&
+                        effectiveIrLuma >= darkIrMinCoreLuma &&
+                        irContrast >= darkIrMinContrast &&
+                        darkSteepDrops >= 7 &&
+                        outerMean <= 42 &&
+                        outerMax <= 68 &&
+                        (isNearIrMagenta || (bestLuma >= outerMean * 2 + 35 && bestLuma - outerMax >= 35))
 
+                    if (brightIrPass || dark940nmIrPass) {
+                        matchedKind = "IR_SIGNAL"
+                        matchedLabel = if (isNearIrMagenta) "850nm IR Emitter" else "940nm Dark-IR Emitter"
+                        val lumaFactor = if (brightIrPass) effectiveIrLuma / 255f else (effectiveIrLuma / 140f).coerceIn(0.65f, 0.96f)
+                        matchedStrength = (lumaFactor * 0.56f +
+                            (irContrast / 140f).coerceIn(0f, 1f) * 0.34f +
+                            (if (isNearIrMagenta) 0.10f else 0.06f)).coerceIn(0.84f, 1.0f)
+                    }
+                }
+
+                if (matchedKind == null && glintEnabled && !isNearIrMagenta) {
+                    val glintContrast = bestLuma - outerMean
+                    var glintSteepDrops = 0
+                    for ((dx, dy) in dirOffsets) {
+                        val ol = sampleLuma(bestX + dx, bestY + dy)
+                        if (bestLuma - ol >= glintMinDirectionalDrop) glintSteepDrops++
+                    }
+                    val maxAllowedGlintOuter = (glintMinCoreLuma - glintMinDirectionalDrop).coerceIn(115, 195)
+                    val hasDarkLensPocket = outerMin <= 84 &&
+                        outerMean <= 128 &&
+                        glintContrast >= max(glintMinRingContrast, 72)
+
+                    if (bestLuma >= glintMinCoreLuma &&
+                        glintSteepDrops >= 7 &&
+                        outerMax <= maxAllowedGlintOuter &&
+                        hasDarkLensPocket
+                    ) {
+                        matchedKind = "CAMERA_GLINT"
+                        matchedLabel = "Lens Glint"
+                        matchedStrength = ((bestLuma / 255f) * 0.58f +
+                            (glintContrast / 150f).coerceIn(0f, 1f) * 0.36f +
+                            0.04f).coerceIn(0.84f, 1.0f)
+                    }
+                }
+
+                if (matchedKind != null) {
                     val mapped = mapSensorToNormalizedViewport(
                         rawX = bestX.toFloat(),
                         rawY = bestY.toFloat(),
                         bufferWidth = width,
                         bufferHeight = height,
-                        rotationDegrees = rotation,
+                        rotationDegrees = rotationDegrees,
                         useFrontCamera = useFrontCamera,
                         viewportAspectRatio = viewportAspectRatio
                     )
-                    if (mapped == null) {
-                        x += step
-                        continue
-                    }
-
-                    val (normX, normY) = mapped
-                    val normalizedStrength = ((effectiveCenterLuma / 255f) * 0.58f +
-                        (ringContrast / 150f).coerceIn(0f, 1f) * 0.34f +
-                        (if (isIrEmitter) 0.08f else 0.04f)).coerceIn(0.82f, 1.0f)
-
-                    val sigKind = if (isIrEmitter) "IR_SIGNAL" else "CAMERA_GLINT"
-                    val estRange = (1.6f * cameraZoomRatio.coerceAtLeast(1f)).coerceIn(0.4f, 12.0f)
-
-                    rawCandidates.add(
-                        OpticalAnomalyPoint(
-                            normalizedX = normX,
-                            normalizedY = normY,
-                            intensity = normalizedStrength,
-                            isSpecularGlint = sigKind == "CAMERA_GLINT",
-                            signatureKind = sigKind,
-                            label = if (sigKind == "CAMERA_GLINT") "Lens Glint" else "IR Emitter",
-                            estimatedRangeMeters = estRange
+                    if (mapped != null) {
+                        val (normX, normY) = mapped
+                        rawCandidates.add(
+                            OpticalAnomalyPoint(
+                                normalizedX = normX,
+                                normalizedY = normY,
+                                intensity = matchedStrength,
+                                isSpecularGlint = matchedKind == "CAMERA_GLINT",
+                                signatureKind = matchedKind,
+                                label = matchedLabel,
+                                estimatedRangeMeters = 0f // Honest unknown monocular range
+                            )
                         )
-                    )
-                    x += step
+                    }
                 }
-                y += step
+                x += step
             }
-
-            // Spatial Non-Maximum Suppression (NMS) — keep tighter 0.08f radius so multi-LED IR rings can lock cleanly
-            val sorted = rawCandidates.sortedByDescending { it.intensity }
-            val suppressed = mutableListOf<OpticalAnomalyPoint>()
-            for (pt in sorted) {
-                val tooClose = suppressed.any { existing ->
-                    val dx = existing.normalizedX - pt.normalizedX
-                    val dy = existing.normalizedY - pt.normalizedY
-                    (dx * dx + dy * dy) < (0.09f * 0.09f)
-                }
-                if (!tooClose) {
-                    suppressed.add(pt)
-                    if (suppressed.size >= 4) break
-                }
-            }
-            suppressed
-        } catch (_: Exception) {
-            emptyList()
+            y += step
         }
+
+        // Spatial Non-Maximum Suppression (NMS)
+        val sorted = rawCandidates.sortedByDescending { it.intensity }
+        val suppressed = mutableListOf<OpticalAnomalyPoint>()
+        for (pt in sorted) {
+            val tooClose = suppressed.any { existing ->
+                val dx = existing.normalizedX - pt.normalizedX
+                val dy = existing.normalizedY - pt.normalizedY
+                (dx * dx + dy * dy) < (0.08f * 0.08f)
+            }
+            if (!tooClose) {
+                suppressed.add(pt)
+                if (suppressed.size >= 4) break
+            }
+        }
+        return suppressed
     }
 }
 
@@ -437,7 +640,6 @@ class OmniShapeTracker {
                     val centerL = sampleY(sx0 + cW / 2, sy0 + cH / 2)
                     val hasDarkAperture = centerL <= 48 && maxL >= 145
 
-                    // Strict high-contrast gate so only crisp physical silhouettes become motion anchors
                     if ((gx + gy) >= 38 && dyn >= 70) {
                         val mapped = RealTimeVisionAnalyzer.mapSensorToNormalizedViewport(
                             rawX = (sx0 + cW * 0.5f),
@@ -609,8 +811,6 @@ class OmniShapeTracker {
             activeTracks.addAll(updated)
 
             activeTracks.filter { it.framesSeen >= 4 }.map { tr ->
-                val apparentDiag = hypot(tr.xMax - tr.xMin, tr.yMax - tr.yMin).coerceAtLeast(0.12f)
-                val estRange = ((0.55f / apparentDiag) * cameraZoomRatio.coerceAtLeast(1f)).coerceIn(0.4f, 11.5f)
                 AiRecognizedDevice(
                     objectName = "Motion Anchor #${tr.id}",
                     concealmentHost = roomName,
@@ -627,7 +827,7 @@ class OmniShapeTracker {
                     trackingId = tr.id,
                     isLiveTracked = true,
                     shapeProfile = tr.shapeProfile,
-                    estimatedRangeMeters = estRange,
+                    estimatedRangeMeters = 0f,
                     hasDarkApertureCore = tr.hasDarkCore
                 )
             }

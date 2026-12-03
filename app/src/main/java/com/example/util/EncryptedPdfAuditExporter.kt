@@ -1,10 +1,13 @@
 package com.example.util
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import com.example.data.model.ScanLog
+import com.example.data.pdf.ExportedAuditPdf
 import com.example.data.pdf.PdfGenerationService
+import com.example.data.pdf.PdfPassphrasePolicy
 import com.example.data.repository.ScanLogRepository
 import java.io.File
 
@@ -14,7 +17,8 @@ data class GeneratedAuditReport(
     val encryptedEnvelopeFile: File,
     val sha256Fingerprint: String,
     val cipherSpec: String,
-    val logCount: Int
+    val logCount: Int,
+    val isEncrypted: Boolean = true
 )
 
 object EncryptedPdfAuditExporter {
@@ -47,13 +51,30 @@ object EncryptedPdfAuditExporter {
         }
     }
 
-    fun shareAuditReportPdf(context: Context, report: GeneratedAuditReport) {
+    suspend fun exportAuditPdf(
+        context: Context,
+        logs: List<ScanLog>,
+        roomName: String,
+        passphrasePolicy: PdfPassphrasePolicy,
+        auditorLabel: String
+    ): Result<ExportedAuditPdf> {
+        val service = PdfGenerationService(context)
+        return service.exportAuditPdf(
+            logs = logs,
+            roomName = roomName,
+            passphrasePolicy = passphrasePolicy,
+            auditorLabel = auditorLabel
+        )
+    }
+
+    fun createShareIntent(report: GeneratedAuditReport): Intent {
+        val subjectPrefix = if (report.isEncrypted) "Encrypted" else "Unencrypted"
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = "application/pdf"
             putExtra(Intent.EXTRA_STREAM, report.pdfUri)
             putExtra(
                 Intent.EXTRA_SUBJECT,
-                "CameraScout Encrypted Security Audit Report (${report.logCount} Detections)"
+                "CameraScout $subjectPrefix Security Audit Report (${report.logCount} Detections)"
             )
             putExtra(
                 Intent.EXTRA_TEXT,
@@ -61,11 +82,17 @@ object EncryptedPdfAuditExporter {
                     "Cipher Suite: ${report.cipherSpec}\n" +
                     "SHA-256 Integrity Seal: ${report.sha256Fingerprint}"
             )
+            clipData = ClipData.newRawUri("CameraScout Audit PDF", report.pdfUri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val chooser = Intent.createChooser(shareIntent, "Export Encrypted Audit PDF").apply {
+        return Intent.createChooser(shareIntent, "Export Audit PDF").apply {
+            clipData = ClipData.newRawUri("CameraScout Audit PDF", report.pdfUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(chooser)
+    }
+
+    fun shareAuditReportPdf(context: Context, report: GeneratedAuditReport) {
+        context.startActivity(createShareIntent(report))
     }
 }

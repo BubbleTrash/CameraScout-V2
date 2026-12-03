@@ -337,4 +337,76 @@ class DeviceSignatureMatcherTest {
 
         assertEquals(null, match)
     }
+
+    @Test
+    fun rejectsBenignHome5gAndBleSpeakerRfStopwordsAndSkipsMutedCatalogHydration() {
+        val plainObject = AiRecognizedDevice(
+            objectName = "Electronic Box #9",
+            concealmentHost = "Living Room",
+            threatLevel = "LOW",
+            confidence = 70,
+            explanation = "30 FPS track",
+            mitigationStep = "Inspect",
+            boxXMin = 0.40f,
+            boxYMin = 0.42f,
+            boxXMax = 0.56f,
+            boxYMax = 0.54f,
+            isLiveTracked = true,
+            hasDarkApertureCore = true,
+            shapeProfile = "Compact Rect Electronic Profile"
+        )
+        val benignSignals = listOf(
+            WirelessSignalItem(
+                id = "WIFI:11:22:33:44:55:66",
+                nameOrSsid = "Home_5G",
+                bssidOrMac = "11:22:33:44:55:66",
+                rssiDbm = -58,
+                frequencyMhz = 5180,
+                protocol = "Wi-Fi 5GHz",
+                vendorHint = "Standard IEEE 802.11 Transceiver",
+                isHiddenSsid = false,
+                threatLevel = "LOW",
+                riskReason = "Normal ambient wireless infrastructure"
+            ),
+            WirelessSignalItem(
+                id = "BLE:AA:BB:CC:DD:EE:FF",
+                nameOrSsid = "BLE_Speaker",
+                bssidOrMac = "AA:BB:CC:DD:EE:FF",
+                rssiDbm = -62,
+                frequencyMhz = 2402,
+                protocol = "BLE 5.0",
+                vendorHint = "BLE Peripheral Beacon",
+                isHiddenSsid = false,
+                threatLevel = "LOW",
+                riskReason = "Normal ambient wireless infrastructure"
+            )
+        )
+        val match = DeviceSignatureMatcher.matchTrackedObject(
+            tracked = plainObject,
+            nearbySpot = null,
+            sensorSnapshot = SensorSnapshot(magnitudeUt = 44f, baselineUt = 42f, deltaUt = 2f, acRippleRmsUt = 0.2f),
+            wirelessSignals = benignSignals,
+            activeSignatures = DeviceSignatureCatalog.defaultSignatures
+        )
+        assertEquals("Benign Home_5G / BLE_Speaker must NEVER false-match surveillance signatures", null, match)
+
+        // Muted signature in catalog must NOT hydrate AI detection
+        val mutedUsbCatalog = DeviceSignatureCatalog.defaultSignatures.map {
+            if (it.id == "cam_usb_wall_charger") it.copy(isActiveInDetector = false) else it
+        }
+        val rawAi = AiRecognizedDevice(
+            objectName = "Suspicious USB Adapter",
+            concealmentHost = "Wall Outlet",
+            threatLevel = "CRITICAL",
+            confidence = 91,
+            explanation = "Pinhole beside USB port",
+            mitigationStep = "",
+            matchedSignatureId = "cam_usb_wall_charger",
+            deviceCategory = "CONSUMER_ELECTRONICS",
+            cameraVisualCues = ""
+        )
+        val hydrated = DeviceSignatureMatcher.hydrateAiDetectionWithCatalog(rawAi, mutedUsbCatalog)
+        assertEquals("Muted catalog signature must not overwrite category", "CONSUMER_ELECTRONICS", hydrated.deviceCategory)
+        assertEquals("Muted catalog signature must not inject cues", "", hydrated.cameraVisualCues)
+    }
 }

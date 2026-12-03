@@ -1,9 +1,11 @@
 package com.example.data.repository
 
+import com.example.core.firebase.FirebaseBootstrap
 import com.example.data.local.DeviceSignatureEntity
-import com.google.firebase.Firebase
+import com.example.data.local.SignatureIdNormalizer
+import com.example.data.local.SyncStatus
+import com.example.util.uppercaseUs
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -15,15 +17,17 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
 
 /**
  * Cloud Firestore synchronization repository for user-authored custom device signatures.
  * Mirrors custom [DeviceSignatureEntity] profiles to `/users/{userId}/custom_device_signatures/{signatureId}`
- * so custom camera/bug profiles survive app reinstalls and phone upgrades.
+ * with owner-scoped isolation, canonical IDs, `Locale.US` normalization, and bounded write timeouts.
  */
 class CustomDeviceSignatureCloudRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val db: FirebaseFirestore?,
+    private val auth: FirebaseAuth? = FirebaseBootstrap.safeAuth(),
+    private val operationTimeoutMs: Long = 4_000L
 ) : CustomSignatureCloudSyncPort {
     private val allowedCategories = setOf(
         "SECURITY_CAMERA",
@@ -44,32 +48,37 @@ class CustomDeviceSignatureCloudRepository(
         "VERTICAL_WALL_PLATE"
     )
 
-    private fun requireUserId(): String {
-        return auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in with Google before syncing custom signatures.")
+    private fun requireDbAndUid(): Result<Pair<FirebaseFirestore, String>> {
+        val firestore = db
+            ?: return Result.failure(IllegalStateException("Cloud Firestore is unavailable in offline mode."))
+        val uid = auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
+            ?: return Result.failure(IllegalStateException("User must be signed in with Google before syncing custom signatures."))
+        return Result.success(firestore to uid)
     }
 
     override fun observeCustomSignatures(userId: String): Flow<List<DeviceSignatureEntity>> = flow {
-        if (userId.isBlank()) {
+        val firestore = db
+        if (firestore == null || userId.isBlank()) {
             emit(emptyList())
             return@flow
         }
         val path = "users/$userId/custom_device_signatures"
         emitAll(
-            db.collection("users").document(userId).collection("custom_device_signatures")
+            firestore.collection("users").document(userId).collection("custom_device_signatures")
                 .snapshots()
                 .map { snapshot ->
                     snapshot.documents.mapNotNull { doc ->
                         val data = doc.data ?: return@mapNotNull null
                         val name = (data["name"] as? String)?.trim().orEmpty()
                         if (name.isEmpty()) return@mapNotNull null
-                        val rawCat = (data["category"] as? String)?.uppercase() ?: "CONSUMER_ELECTRONICS"
-                        val rawThreat = (data["threatLevel"] as? String)?.uppercase() ?: "HIGH"
-                        val rawGeo = (data["shapeGeometry"] as? String)?.uppercase() ?: "COMPACT_RECT_BLOCK"
+                        val rawCat = (data["category"] as? String)?.trim()?.uppercaseUs() ?: "CONSUMER_ELECTRONICS"
+                        val rawThreat = (data["threatLevel"] as? String)?.trim()?.uppercaseUs() ?: "HIGH"
+                        val rawGeo = (data["shapeGeometry"] as? String)?.trim()?.uppercaseUs() ?: "COMPACT_RECT_BLOCK"
                         val aspectMin = ((data["aspectRatioMin"] as? Number)?.toFloat() ?: 0.6f).coerceIn(0.1f, 10f)
                         val aspectMax = ((data["aspectRatioMax"] as? Number)?.toFloat() ?: 1.6f).coerceIn(aspectMin, 10f)
                         val magMin = ((data["expectedMagneticMinUt"] as? Number)?.toFloat() ?: 55f).coerceIn(0f, 5000f)
                         val magMax = ((data["expectedMagneticMaxUt"] as? Number)?.toFloat() ?: 160f).coerceIn(magMin, 5000f)
+                        val updatedMs = doc.getTimestamp("updatedAt")?.toDate()?.time ?: 0L
 
                         DeviceSignatureEntity(
                             id = doc.id,
@@ -94,7 +103,10 @@ class CustomDeviceSignatureCloudRepository(
                             commonConcealmentHosts = (data["commonConcealmentHosts"] as? String)?.take(400).orEmpty(),
                             inspectionChecklist = (data["inspectionChecklist"] as? String)?.take(800).orEmpty(),
                             isActiveInDetector = data["activeInDetector"] as? Boolean ?: true,
-                            isCustomUserEntry = true
+                            isCustomUserEntry = true,
+                            ownerUserId = userId,
+                            syncState = SyncStatus.SYNCED,
+                            updatedAtEpochMs = updatedMs
                         )
                     }
                 }
@@ -104,7 +116,7 @@ class CustomDeviceSignatureCloudRepository(
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == userId) {
+                    if (exceptionToLog != null && auth?.currentUser?.uid == userId) {
                         handleFirestoreError(exceptionToLog, OperationType.LIST, path)
                     }
                     throw error
@@ -113,18 +125,17 @@ class CustomDeviceSignatureCloudRepository(
     }
 
     override suspend fun upsertCustomSignature(signature: DeviceSignatureEntity): Result<Unit> {
-        val uid = try {
-            requireUserId()
-        } catch (e: Exception) {
-            return Result.failure(e)
-        }
-        val safeId = sanitizeDocId(signature.id)
-        val docRef = db.collection("users").document(uid)
+        val (firestore, uid) = requireDbAndUid().getOrElse { return Result.failure(it) }
+        val safeId = SignatureIdNormalizer.canonicalId(signature.id, prefix = "custom")
+        val docRef = firestore.collection("users").document(uid)
             .collection("custom_device_signatures").document(safeId)
 
-        val category = signature.category.uppercase().takeIf { it in allowedCategories } ?: "CONSUMER_ELECTRONICS"
-        val threatLevel = signature.threatLevel.uppercase().takeIf { it in allowedThreatLevels } ?: "HIGH"
-        val shapeGeometry = signature.shapeGeometry.uppercase().takeIf { it in allowedGeometries } ?: "COMPACT_RECT_BLOCK"
+        val category = signature.category.trim().uppercaseUs().takeIf { it in allowedCategories }
+            ?: "CONSUMER_ELECTRONICS"
+        val threatLevel = signature.threatLevel.trim().uppercaseUs().takeIf { it in allowedThreatLevels }
+            ?: "HIGH"
+        val shapeGeometry = signature.shapeGeometry.trim().uppercaseUs().takeIf { it in allowedGeometries }
+            ?: "COMPACT_RECT_BLOCK"
         val aspectMin = signature.aspectRatioMin.toDouble().coerceIn(0.1, 10.0)
         val aspectMax = signature.aspectRatioMax.toDouble().coerceIn(aspectMin, 10.0)
         val magMin = signature.expectedMagneticMinUt.toDouble().coerceIn(0.0, 5000.0)
@@ -155,15 +166,20 @@ class CustomDeviceSignatureCloudRepository(
         )
 
         return try {
-            val snapshot = docRef.get().await()
-            if (snapshot.exists()) {
-                docRef.update(mutableFields).await()
-            } else {
-                val createPayload = mutableFields + mapOf(
-                    "userId" to uid,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
-                docRef.set(createPayload).await()
+            withTimeout(operationTimeoutMs) {
+                try {
+                    docRef.update(mutableFields).await()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                        val createPayload = mutableFields + mapOf(
+                            "userId" to uid,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                        docRef.set(createPayload).await()
+                    } else {
+                        throw e
+                    }
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -175,23 +191,24 @@ class CustomDeviceSignatureCloudRepository(
     }
 
     override suspend fun updateCustomSignatureActiveState(signatureId: String, isActive: Boolean): Result<Unit> {
-        val uid = try {
-            requireUserId()
-        } catch (e: Exception) {
-            return Result.failure(e)
-        }
-        val safeId = sanitizeDocId(signatureId)
-        val docRef = db.collection("users").document(uid)
+        val (firestore, uid) = requireDbAndUid().getOrElse { return Result.failure(it) }
+        val safeId = SignatureIdNormalizer.canonicalId(signatureId, prefix = "custom")
+        val docRef = firestore.collection("users").document(uid)
             .collection("custom_device_signatures").document(safeId)
         return try {
-            val snapshot = docRef.get().await()
-            if (snapshot.exists()) {
-                docRef.update(
-                    mapOf(
-                        "activeInDetector" to isActive,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            withTimeout(operationTimeoutMs) {
+                try {
+                    docRef.update(
+                        mapOf(
+                            "activeInDetector" to isActive,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code != FirebaseFirestoreException.Code.NOT_FOUND) {
+                        throw e
+                    }
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -203,16 +220,14 @@ class CustomDeviceSignatureCloudRepository(
     }
 
     override suspend fun deleteCustomSignature(signatureId: String): Result<Unit> {
-        val uid = try {
-            requireUserId()
-        } catch (e: Exception) {
-            return Result.failure(e)
-        }
-        val safeId = sanitizeDocId(signatureId)
-        val docRef = db.collection("users").document(uid)
+        val (firestore, uid) = requireDbAndUid().getOrElse { return Result.failure(it) }
+        val safeId = SignatureIdNormalizer.canonicalId(signatureId, prefix = "custom")
+        val docRef = firestore.collection("users").document(uid)
             .collection("custom_device_signatures").document(safeId)
         return try {
-            docRef.delete().await()
+            withTimeout(operationTimeoutMs) {
+                docRef.delete().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -220,10 +235,5 @@ class CustomDeviceSignatureCloudRepository(
             handleFirestoreError(e, OperationType.DELETE, docRef.path)
             Result.failure(e)
         }
-    }
-
-    private fun sanitizeDocId(rawId: String): String {
-        val cleaned = rawId.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(128)
-        return cleaned.ifBlank { "custom_profile" }
     }
 }

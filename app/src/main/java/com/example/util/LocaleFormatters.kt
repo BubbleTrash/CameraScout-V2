@@ -14,3 +14,7 @@ fun Double.formatUs(decimals: Int = 1): String =
 
 fun Byte.formatHexUs(): String =
     String.format(Locale.US, "%02X", this)
+
+fun String.uppercaseUs(): String = uppercase(Locale.US)
+
+fun String.lowercaseUs(): String = lowercase(Locale.US)

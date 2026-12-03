@@ -7,6 +7,7 @@ import android.net.NetworkCapabilities
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Abstraction for observing network availability transitions so cloud sync coordinators can
@@ -18,7 +19,9 @@ interface NetworkReconnectSource {
 
 /**
  * Lightweight, lifecycle-safe [ConnectivityManager.NetworkCallback] observer (API 24+) that emits
- * a signal whenever a validated/internet-capable default network becomes available.
+ * a reconnect signal only when a validated internet-capable default network transitions into
+ * availability (suppressing noisy redundant `onCapabilitiesChanged` RSSI/bandwidth ticks while
+ * already connected).
  */
 class NetworkReconnectMonitor(
     context: Context
@@ -33,20 +36,33 @@ class NetworkReconnectMonitor(
             return@callbackFlow
         }
 
+        val isValidatedConnected = AtomicBoolean(false)
+
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                trySend(Unit)
+                val caps = runCatching { connectivityManager.getNetworkCapabilities(network) }.getOrNull()
+                if (caps == null || isInternetValidated(caps)) {
+                    if (isValidatedConnected.compareAndSet(false, true)) {
+                        trySend(Unit)
+                    }
+                }
             }
 
             override fun onCapabilitiesChanged(
                 network: Network,
                 networkCapabilities: NetworkCapabilities
             ) {
-                val hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (hasInternet) {
-                    trySend(Unit)
+                if (isInternetValidated(networkCapabilities)) {
+                    if (isValidatedConnected.compareAndSet(false, true)) {
+                        trySend(Unit)
+                    }
+                } else {
+                    isValidatedConnected.set(false)
                 }
+            }
+
+            override fun onLost(network: Network) {
+                isValidatedConnected.set(false)
             }
         }
 
@@ -65,5 +81,10 @@ class NetworkReconnectMonitor(
         awaitClose {
             runCatching { connectivityManager.unregisterNetworkCallback(callback) }
         }
+    }
+
+    private fun isInternetValidated(capabilities: NetworkCapabilities): Boolean {
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 }

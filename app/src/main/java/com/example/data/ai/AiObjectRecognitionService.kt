@@ -1,29 +1,101 @@
 package com.example.data.ai
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.util.Log
+import com.example.core.clock.MonotonicClock
+import com.example.core.clock.SystemMonotonicClock
+import com.example.core.dispatchers.DefaultDispatcherProvider
+import com.example.core.dispatchers.DispatcherProvider
+import com.example.core.firebase.FirebaseBootstrap
+import com.example.data.local.DeviceSignatureCatalog
+import com.example.data.local.DeviceSignatureEntity
+import com.example.data.model.AiModelPrecisionMode
 import com.example.data.model.AiRecognizedDevice
+import com.example.data.model.AiScanCadenceMode
 import com.example.data.model.GroundedIntelResult
 import com.example.data.model.GroundingSourceLink
+import com.example.data.sensors.OuiVendorDatabase
 import com.example.util.formatUs
+import com.example.util.lowercaseUs
+import com.example.util.uppercaseUs
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.LatLng
 import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.Tool
 import com.google.firebase.ai.type.ToolConfig
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.retrievalConfig
+import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
-import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
-class AiObjectRecognitionService {
+/**
+ * Low-latency Firebase AI Logic Vision, Threat Intelligence, and Safety Locator service (M4)
+ * implementing [VisionAiPort].
+ *
+ * Key M4 upgrades:
+ * 1. **`ThinkingLevel.LOW` on `gemini-3.8-flash`** (both Pass-1 deep scan and Pass-2 crop verify)
+ *    reducing reasoning latency while preserving strict anti-hallucination schema accuracy.
+ * 2. **`AUTO_HYBRID` model routing**: `gemini-3.5-flash-lite` for continuous live sweeps,
+ *    `gemini-3.8-flash` (`ThinkingLevel.LOW`) for manual deep scans.
+ * 3. **Parallel Pass-2 ROI crop verification off `Dispatchers.Main`**: executes up to
+ *    `maxCandidatesToVerify` zoomed crops concurrently on `dispatchers.io`/`dispatchers.default`.
+ * 4. **Fence-tolerant, NaN/`"null"`-safe JSON parser**: strips markdown code fences and prevents
+ *    Android `JSONObject.optString` literal `"null"` strings or `NaN` coordinate crashes.
+ * 5. **Monotonic exponential backoff + genuine [OnDeviceVisionFallback]**: gracefully falls back
+ *    to corroborated local optical/EM/RF detection when cloud AI is offline, unconfigured, or
+ *    temporarily backing off (`5s -> 10s -> 20s -> 40s -> 60s`).
+ */
+class AiObjectRecognitionService(
+    private val appContext: Context? = null,
+    private val clock: MonotonicClock = SystemMonotonicClock,
+    private val dispatchers: DispatcherProvider = DefaultDispatcherProvider,
+    private val onDeviceFallback: OnDeviceVisionFallback = OnDeviceVisionFallback(),
+    private val activeSignaturesProvider: () -> List<DeviceSignatureEntity> = { DeviceSignatureCatalog.defaultSignatures }
+) : VisionAiPort {
+
+    private val consecutiveFailures = AtomicInteger(0)
+    private val backoffUntilUptimeMs = AtomicLong(0L)
+
+    override val isCloudConfigured: Boolean
+        get() = appContext?.let { FirebaseBootstrap.isConfigured(it) }
+            ?: (FirebaseBootstrap.safeAuth() != null)
+
+    fun isInErrorBackoff(): Boolean = clock.uptimeMs() < backoffUntilUptimeMs.get()
+
+    fun remainingBackoffMs(): Long = (backoffUntilUptimeMs.get() - clock.uptimeMs()).coerceAtLeast(0L)
+
+    fun resetBackoff() {
+        consecutiveFailures.set(0)
+        backoffUntilUptimeMs.set(0L)
+    }
+
+    internal fun recordCloudFailure(): Long {
+        val count = consecutiveFailures.incrementAndGet()
+        val shift = (count - 1).coerceIn(0, 4)
+        val delayMs = (BASE_BACKOFF_MS shl shift).coerceAtMost(MAX_BACKOFF_MS)
+        backoffUntilUptimeMs.set(clock.uptimeMs() + delayMs)
+        return delayMs
+    }
+
+    private fun recordCloudSuccess() {
+        resetBackoff()
+    }
 
     private val recognitionSchema = Schema.obj(
         properties = mapOf(
@@ -53,13 +125,13 @@ class AiObjectRecognitionService {
                                 "NETWORK_INFRASTRUCTURE",
                                 "SMART_HOME_SENSOR"
                             ),
-                            description = "Primary device category. Use SECURITY_CAMERA for any visible working security camera, CCTV dome/bullet/turret cam, Wi-Fi indoor cam, baby monitor cam, doorbell cam, or webcam. Use HIDDEN_CAMERA for covert/pinhole cameras."
+                            description = "Primary device category. Use SECURITY_CAMERA for any visible working security camera. Use HIDDEN_CAMERA for covert/pinhole cameras."
                         ),
                         "cameraVisualCues" to Schema.string(
-                            description = "Concrete visual evidence actually seen in the photo (e.g., 'black circular glass camera lens centered in white dome with IR LED ring', 'swivel mount bullet barrel with dark front optic and status LED')"
+                            description = "Concrete visual evidence actually seen in the photo"
                         ),
                         "concealmentHost" to Schema.string(
-                            description = "Where the camera or device is mounted or located (e.g., 'Ceiling mount', 'Shelf', 'Wall bracket', 'Wall outlet')"
+                            description = "Where the camera or device is mounted or located"
                         ),
                         "threatLevel" to Schema.enumeration(
                             values = listOf("LOW", "MEDIUM", "HIGH", "CRITICAL"),
@@ -69,16 +141,16 @@ class AiObjectRecognitionService {
                             description = "Honest calibrated confidence 0 to 100 based solely on visual clarity in the frame. Do not include guesses below 60."
                         ),
                         "electronicSignature" to Schema.string(
-                            description = "Likely hardware/electronic profile (e.g., 'Active IP Security Camera / CMOS + IR', 'Wired PoE CCTV', 'Wi-Fi IoT Camera Module')"
+                            description = "Likely hardware/electronic profile"
                         ),
                         "shapeProfile" to Schema.string(
-                            description = "Observed physical housing geometry (e.g., 'Dome Security Housing', 'Bullet Camera Barrel', 'Pan-Tilt Sphere', 'Compact Cube', 'Wall Plate')"
+                            description = "Observed physical housing geometry"
                         ),
                         "irSignalStatus" to Schema.string(
-                            description = "Observed infrared LED ring or status LED (e.g., 'Visible IR LED Ring Around Lens', 'Active Status LED', 'Passive / No Visible IR')"
+                            description = "Observed infrared LED ring or status LED"
                         ),
                         "glintSignature" to Schema.string(
-                            description = "Observed optical glass lens or bezel reflection (e.g., 'Dark Circular Glass Camera Lens', 'Smoked Acrylic Dome', 'Pinpoint Specular Reflection')"
+                            description = "Observed optical glass lens or bezel reflection"
                         ),
                         "estimatedRangeMeters" to Schema.double(
                             description = "Estimated distance from phone to object in meters (0.2 to 12.0)"
@@ -90,16 +162,16 @@ class AiObjectRecognitionService {
                             description = "Practical next verification step for the user"
                         ),
                         "boxYMin" to Schema.integer(
-                            description = "Tight bounding box TOP edge in normalized 0..1000 integer coordinates (0 = top of image, 1000 = bottom)"
+                            description = "Tight bounding box TOP edge in normalized 0..1000 integer coordinates"
                         ),
                         "boxXMin" to Schema.integer(
-                            description = "Tight bounding box LEFT edge in normalized 0..1000 integer coordinates (0 = left edge, 1000 = right edge)"
+                            description = "Tight bounding box LEFT edge in normalized 0..1000 integer coordinates"
                         ),
                         "boxYMax" to Schema.integer(
-                            description = "Tight bounding box BOTTOM edge in normalized 0..1000 integer coordinates (must be > boxYMin)"
+                            description = "Tight bounding box BOTTOM edge in normalized 0..1000 integer coordinates"
                         ),
                         "boxXMax" to Schema.integer(
-                            description = "Tight bounding box RIGHT edge in normalized 0..1000 integer coordinates (must be > boxXMin)"
+                            description = "Tight bounding box RIGHT edge in normalized 0..1000 integer coordinates"
                         )
                     ),
                     optionalProperties = listOf(
@@ -119,18 +191,21 @@ class AiObjectRecognitionService {
 
     private val visionModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = MODEL_FLASH_DEEP,
             generationConfig = generationConfig {
                 temperature = 0.1f
                 responseMimeType = "application/json"
                 responseSchema = recognitionSchema
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
             }
         )
     }
 
     private val fastRealtimeVisionModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.5-flash-lite",
+            modelName = MODEL_FLASH_LITE,
             generationConfig = generationConfig {
                 temperature = 0.1f
                 responseMimeType = "application/json"
@@ -142,10 +217,10 @@ class AiObjectRecognitionService {
     private val cropVerificationSchema = Schema.obj(
         properties = mapOf(
             "confirmed" to Schema.boolean(
-                description = "True ONLY if this zoomed high-resolution close-up unmistakably shows a real camera lens, security camera housing, hidden pinhole camera, or surveillance bug. False for ordinary screws, wall marks, shadows, blank outlets, vents without lenses, or furniture."
+                description = "True ONLY if this zoomed high-resolution close-up unmistakably shows a real camera lens, security camera housing, hidden pinhole camera, or surveillance bug."
             ),
             "refinedName" to Schema.string(
-                description = "More specific device name visible in the zoomed crop (e.g., 'Ceiling Dome CCTV Camera', 'Indoor Pan-Tilt Wi-Fi Camera', 'USB Charger Pinhole Lens')"
+                description = "More specific device name visible in the zoomed crop"
             ),
             "deviceCategory" to Schema.enumeration(
                 values = listOf(
@@ -161,13 +236,13 @@ class AiObjectRecognitionService {
             ),
             "threatLevel" to Schema.enumeration(
                 values = listOf("LOW", "MEDIUM", "HIGH", "CRITICAL"),
-                description = "Confirmed threat level (HIGH for visible working security camera, CRITICAL for covert hidden camera/bug)"
+                description = "Confirmed threat level"
             ),
             "refinedConfidence" to Schema.integer(
                 description = "Calibrated confidence 0..100 after inspecting the zoomed high-resolution crop"
             ),
             "visualEvidence" to Schema.string(
-                description = "Specific close-up optical evidence observed (e.g., 'circular dark glass lens barrel with 6 IR LEDs')"
+                description = "Specific close-up optical evidence observed"
             )
         ),
         optionalProperties = listOf("refinedName", "visualEvidence")
@@ -175,21 +250,173 @@ class AiObjectRecognitionService {
 
     private val cropVerificationModel by lazy {
         Firebase.ai.generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = MODEL_FLASH_DEEP,
             generationConfig = generationConfig {
                 temperature = 0.1f
                 responseMimeType = "application/json"
                 responseSchema = cropVerificationSchema
+                thinkingConfig = thinkingConfig {
+                    thinkingLevel = ThinkingLevel.LOW
+                }
             }
         )
     }
 
-    // Grounded with Google Search (gemini-3.8-flash + Tool.googleSearch())
     private val googleSearchGroundedModel by lazy {
         Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-            modelName = "gemini-3.8-flash",
+            modelName = MODEL_FLASH_DEEP,
             tools = listOf(Tool.googleSearch())
         )
+    }
+
+    /**
+     * [VisionAiPort] entry point accepting compressed JPEG bytes with automatic offline/backoff
+     * fallback to [OnDeviceVisionFallback] and off-main-thread execution.
+     */
+    override suspend fun analyzeFrame(
+        frameJpeg: ByteArray,
+        width: Int,
+        height: Int,
+        roomLocation: String,
+        telemetryContext: VisionTelemetryContext,
+        activeCatalogDigest: String,
+        useFastModel: Boolean
+    ): Result<AiVisionFrameResult> = withContext(dispatchers.io) {
+        val startMs = clock.uptimeMs()
+        if (!isCloudConfigured || isInErrorBackoff() || frameJpeg.isEmpty()) {
+            val fallback = onDeviceFallback.analyze(
+                roomLocation = roomLocation,
+                telemetryContext = telemetryContext,
+                activeSignatures = activeSignaturesProvider(),
+                nowUptimeMs = clock.uptimeMs()
+            )
+            return@withContext Result.success(
+                fallback.copy(latencyMs = (clock.uptimeMs() - startMs).coerceAtLeast(0L))
+            )
+        }
+
+        val bitmap = BitmapFactory.decodeByteArray(frameJpeg, 0, frameJpeg.size)
+            ?: return@withContext Result.success(
+                onDeviceFallback.analyze(
+                    roomLocation = roomLocation,
+                    telemetryContext = telemetryContext,
+                    activeSignatures = activeSignaturesProvider(),
+                    nowUptimeMs = clock.uptimeMs()
+                )
+            )
+
+        val wirelessSummary = if (telemetryContext.wirelessSignals.isEmpty()) {
+            "No nearby RF sweep telemetry"
+        } else {
+            telemetryContext.wirelessSignals.take(4).joinToString("; ") {
+                "${it.nameOrSsid} (${it.vendorHint}, ${it.rssiDbm} dBm)"
+            }
+        }
+
+        try {
+            val cloudResult = analyzeCameraFrame(
+                bitmap = bitmap,
+                roomLocation = roomLocation,
+                filterModeName = telemetryContext.filterModeName,
+                opticalHotspotsCount = telemetryContext.opticalHotspots.size,
+                currentMagneticUt = telemetryContext.currentMagneticUt,
+                useFastModel = useFastModel,
+                targetFilterFocus = telemetryContext.targetFilterFocus,
+                cameraZoomRatio = telemetryContext.cameraZoomRatio,
+                activeWirelessSummary = wirelessSummary,
+                signatureCatalogDigest = activeCatalogDigest
+            )
+            cloudResult.fold(
+                onSuccess = { (summary, rawDevices) ->
+                    val verifiedDevices = if (!useFastModel && rawDevices.isNotEmpty()) {
+                        verifySmallOrBorderlineCandidates(
+                            fullBitmap = bitmap,
+                            candidates = rawDevices,
+                            roomLocation = roomLocation
+                        )
+                    } else {
+                        rawDevices
+                    }
+                    Result.success(
+                        AiVisionFrameResult(
+                            sceneSummary = summary,
+                            devices = verifiedDevices,
+                            usedFastModel = useFastModel,
+                            fromOfflineFallback = false,
+                            latencyMs = (clock.uptimeMs() - startMs).coerceAtLeast(0L)
+                        )
+                    )
+                },
+                onFailure = {
+                    val fallback = onDeviceFallback.analyze(
+                        roomLocation = roomLocation,
+                        telemetryContext = telemetryContext,
+                        activeSignatures = activeSignaturesProvider(),
+                        nowUptimeMs = clock.uptimeMs()
+                    )
+                    Result.success(
+                        fallback.copy(latencyMs = (clock.uptimeMs() - startMs).coerceAtLeast(0L))
+                    )
+                }
+            )
+        } finally {
+            if (!bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    override suspend fun lookupThreatIntel(query: String): Result<ThreatIntelResult> = withContext(dispatchers.io) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter an SSID, MAC OUI, or device model to investigate."))
+        }
+        if (isCloudConfigured && !isInErrorBackoff()) {
+            val cloud = lookupThreatWithGoogleSearch(cleanQuery)
+            if (cloud.isSuccess) {
+                val r = cloud.getOrThrow()
+                return@withContext Result.success(
+                    ThreatIntelResult(
+                        answerText = r.answerText,
+                        searchQueries = r.searchQueries,
+                        sources = r.sources,
+                        searchSuggestionsHtml = r.searchSuggestionsHtml,
+                        isOfflineFallback = false
+                    )
+                )
+            }
+        }
+        // Honest offline local OUI + signature catalog intelligence lookup
+        Result.success(buildLocalOfflineThreatIntel(cleanQuery))
+    }
+
+    override suspend fun locateSafetyResources(
+        query: String,
+        latitude: Double?,
+        longitude: Double?
+    ): Result<SafetyLocatorResult> = withContext(dispatchers.io) {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Enter a city, neighborhood, or address to search local safety resources."))
+        }
+        if (!isCloudConfigured || isInErrorBackoff()) {
+            return@withContext Result.success(
+                SafetyLocatorResult(
+                    answerText = "Cloud Maps lookup is unavailable offline. For \"$cleanQuery\", contact local emergency services, front desk management, or a certified TSCM professional directly once reconnected.",
+                    sources = emptyList(),
+                    hasMapsAttribution = false,
+                    isOfflineFallback = true
+                )
+            )
+        }
+        findSafetyHelpWithGoogleMaps(cleanQuery, latitude, longitude).map { grounded ->
+            SafetyLocatorResult(
+                answerText = grounded.answerText,
+                sources = grounded.sources,
+                hasMapsAttribution = grounded.sources.any { it.isMapsPlace },
+                isOfflineFallback = false
+            )
+        }
     }
 
     suspend fun analyzeCameraFrame(
@@ -203,8 +430,16 @@ class AiObjectRecognitionService {
         cameraZoomRatio: Float = 1.0f,
         activeWirelessSummary: String = "2.4GHz/5GHz Wi-Fi & BLE Active",
         signatureCatalogDigest: String = ""
-    ): Result<Pair<String, List<AiRecognizedDevice>>> {
-        return try {
+    ): Result<Pair<String, List<AiRecognizedDevice>>> = withContext(dispatchers.io) {
+        if (!isCloudConfigured) {
+            return@withContext Result.failure(IllegalStateException("Cloud AI Vision is not configured in offline mode."))
+        }
+        if (isInErrorBackoff()) {
+            return@withContext Result.failure(
+                IllegalStateException("Cloud AI Vision is cooling down (${remainingBackoffMs() / 1000L}s remaining).")
+            )
+        }
+        try {
             val maxDim = if (useFastModel) 896 else 1024
             val scaledBitmap = scaleBitmapUnderLimit(bitmap, maxDim)
             val response = try {
@@ -260,7 +495,7 @@ class AiObjectRecognitionService {
                 """.trimIndent()
 
                 val activeModel = if (useFastModel) fastRealtimeVisionModel else visionModel
-                withTimeout(45_000L) {
+                withTimeout(VISION_TIMEOUT_MS) {
                     activeModel.generateContent(
                         content {
                             image(scaledBitmap)
@@ -280,23 +515,24 @@ class AiObjectRecognitionService {
                 roomLocation = roomLocation,
                 cameraZoomRatio = cameraZoomRatio
             )
+            recordCloudSuccess()
             Result.success(parsed)
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "AI frame recognition timed out", e)
+            recordCloudFailure()
+            runCatching { Log.e(TAG, "AI frame recognition timed out", e) }
             Result.failure(IllegalStateException("AI Vision timed out. Check connection and try again."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "AI frame recognition failed", e)
+            recordCloudFailure()
+            runCatching { Log.e(TAG, "AI frame recognition failed", e) }
             Result.failure(e)
         }
     }
 
     /**
-     * Two-pass high-resolution ROI crop re-verification for small/distant (`boxArea < 4.5%`) or
-     * borderline (`confidence 58..76%`) camera candidates. Crops the region directly from the
-     * full-resolution [fullBitmap] with surrounding housing context so Gemini 3.8 Flash can inspect
-     * fine lens/IR details, boosting true cameras and rejecting false positives.
+     * Two-pass high-resolution ROI crop re-verification executed **in parallel off `Dispatchers.Main`**
+     * for small/distant (`boxArea < 4.5%`) or borderline (`confidence 58..76%`) camera candidates.
      */
     suspend fun verifySmallOrBorderlineCandidates(
         fullBitmap: Bitmap,
@@ -307,31 +543,67 @@ class AiObjectRecognitionService {
         if (candidates.isEmpty() || fullBitmap.isRecycled || fullBitmap.width < 120 || fullBitmap.height < 120) {
             return candidates
         }
-        val verifiedOutput = mutableListOf<AiRecognizedDevice>()
-        var verifiedCount = 0
-
-        for (candidate in candidates) {
-            if (verifiedCount >= maxCandidatesToVerify || !needsCropReVerification(candidate)) {
-                verifiedOutput.add(candidate)
-                continue
-            }
-            verifiedCount++
-            val cropResult = verifySingleCandidateCrop(fullBitmap, candidate, roomLocation)
-            cropResult.fold(
-                onSuccess = { maybeVerified ->
-                    // null means Pass 2 explicitly rejected a false positive — omit it!
-                    if (maybeVerified != null) {
-                        verifiedOutput.add(maybeVerified)
-                    }
-                },
-                onFailure = { err ->
-                    // Network or timeout issue on Pass 2: gracefully preserve Pass 1 candidate
-                    Log.w(TAG, "Pass-2 ROI verification skipped for ${candidate.objectName}: ${err.localizedMessage}")
-                    verifiedOutput.add(candidate)
-                }
-            )
+        return verifyCandidatesInParallel(
+            candidates = candidates,
+            maxCandidatesToVerify = maxCandidatesToVerify
+        ) { candidate ->
+            verifySingleCandidateCrop(fullBitmap, candidate, roomLocation)
         }
-        return verifiedOutput
+    }
+
+    /**
+     * Runs Pass-2 candidate verification concurrently on [dispatchers.default] / [dispatchers.io]
+     * while preserving candidate order and gracefully keeping original candidates on transient errors.
+     */
+    suspend fun verifyCandidatesInParallel(
+        candidates: List<AiRecognizedDevice>,
+        maxCandidatesToVerify: Int = 2,
+        verifier: suspend (AiRecognizedDevice) -> Result<AiRecognizedDevice?>
+    ): List<AiRecognizedDevice> = withContext(dispatchers.default) {
+        if (candidates.isEmpty()) return@withContext emptyList()
+        val verifyIndices = HashSet<Int>()
+        for (idx in candidates.indices) {
+            if (verifyIndices.size >= maxCandidatesToVerify) break
+            if (needsCropReVerification(candidates[idx])) {
+                verifyIndices.add(idx)
+            }
+        }
+        if (verifyIndices.isEmpty()) return@withContext candidates
+
+        coroutineScope {
+            val jobs = candidates.mapIndexed { idx, candidate ->
+                if (idx in verifyIndices) {
+                    async(dispatchers.io) {
+                        val cropResult = verifier(candidate)
+                        cropResult.fold(
+                            onSuccess = { maybeVerified -> maybeVerified },
+                            onFailure = { err ->
+                                runCatching {
+                                    Log.w(TAG, "Pass-2 ROI verification skipped for ${candidate.objectName}: ${err.localizedMessage}")
+                                }
+                                candidate
+                            }
+                        )
+                    }
+                } else {
+                    null
+                }
+            }
+
+            val output = ArrayList<AiRecognizedDevice>(candidates.size)
+            for (idx in candidates.indices) {
+                val job = jobs[idx]
+                if (job == null) {
+                    output.add(candidates[idx])
+                } else {
+                    val resolved = job.await()
+                    if (resolved != null) {
+                        output.add(resolved)
+                    }
+                }
+            }
+            output
+        }
     }
 
     private suspend fun verifySingleCandidateCrop(
@@ -360,7 +632,7 @@ class AiObjectRecognitionService {
                 - Set "confirmed": false if this close-up reveals an ordinary screw, dark shadow, blank outlet hole, wall mark, light fixture, or benign non-camera household item.
             """.trimIndent()
 
-            val response = withTimeout(20_000L) {
+            val response = withTimeout(CROP_TIMEOUT_MS) {
                 cropVerificationModel.generateContent(
                     content {
                         image(scaled)
@@ -384,12 +656,11 @@ class AiObjectRecognitionService {
         }
     }
 
-    /**
-     * Queries up-to-date device/MAC/SSID hardware signatures and counter-surveillance advisories
-     * grounded with live Google Search (`Tool.googleSearch()`).
-     */
-    suspend fun lookupThreatWithGoogleSearch(query: String): Result<GroundedIntelResult> {
-        return try {
+    suspend fun lookupThreatWithGoogleSearch(query: String): Result<GroundedIntelResult> = withContext(dispatchers.io) {
+        if (!isCloudConfigured) {
+            return@withContext Result.failure(IllegalStateException("Google Search grounding unavailable offline."))
+        }
+        try {
             val prompt = """
                 You are a counter-surveillance hardware and wireless security analyst.
                 Use Google Search to investigate this device, SSID, MAC OUI vendor, or hidden camera model: "$query".
@@ -399,7 +670,7 @@ class AiObjectRecognitionService {
                 3. Recommended privacy remediation steps.
             """.trimIndent()
 
-            val response = withTimeout(60_000L) {
+            val response = withTimeout(GROUNDED_TIMEOUT_MS) {
                 googleSearchGroundedModel.generateContent(prompt)
             }
             val text = response.text?.takeIf { it.isNotBlank() }
@@ -423,6 +694,7 @@ class AiObjectRecognitionService {
                 }
             }
 
+            recordCloudSuccess()
             Result.success(
                 GroundedIntelResult(
                     answerText = text,
@@ -432,26 +704,27 @@ class AiObjectRecognitionService {
                 )
             )
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Google Search grounding timed out", e)
+            recordCloudFailure()
+            runCatching { Log.e(TAG, "Google Search grounding timed out", e) }
             Result.failure(IllegalStateException("Google Search threat lookup timed out after 60 seconds."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Google Search grounding failed", e)
+            recordCloudFailure()
+            runCatching { Log.e(TAG, "Google Search grounding failed", e) }
             Result.failure(e)
         }
     }
 
-    /**
-     * Finds nearby physical security, law enforcement, or TSCM (Technical Surveillance Counter-Measures)
-     * resources grounded with Google Maps (`Tool.googleMaps()`).
-     */
     suspend fun findSafetyHelpWithGoogleMaps(
         locationQuery: String,
         latitude: Double? = null,
         longitude: Double? = null
-    ): Result<GroundedIntelResult> {
-        return try {
+    ): Result<GroundedIntelResult> = withContext(dispatchers.io) {
+        if (!isCloudConfigured) {
+            return@withContext Result.failure(IllegalStateException("Google Maps lookup unavailable offline."))
+        }
+        try {
             val toolConfig = if (latitude != null && longitude != null) {
                 ToolConfig(
                     retrievalConfig = retrievalConfig {
@@ -463,7 +736,7 @@ class AiObjectRecognitionService {
             }
 
             val mapsModel = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                modelName = "gemini-3.8-flash",
+                modelName = MODEL_FLASH_DEEP,
                 tools = listOf(Tool.googleMaps()),
                 toolConfig = toolConfig
             )
@@ -473,7 +746,7 @@ class AiObjectRecognitionService {
                 Using Google Maps, list relevant nearby police precincts, security investigation offices, electronics inspection services, or 24-hour safe hotels/places with their addresses and operating details.
             """.trimIndent()
 
-            val response = withTimeout(60_000L) {
+            val response = withTimeout(GROUNDED_TIMEOUT_MS) {
                 mapsModel.generateContent(prompt)
             }
             val text = response.text?.takeIf { it.isNotBlank() }
@@ -495,6 +768,7 @@ class AiObjectRecognitionService {
                 }
             }
 
+            recordCloudSuccess()
             Result.success(
                 GroundedIntelResult(
                     answerText = text,
@@ -502,14 +776,48 @@ class AiObjectRecognitionService {
                 )
             )
         } catch (e: TimeoutCancellationException) {
-            Log.e(TAG, "Google Maps grounding timed out", e)
+            recordCloudFailure()
+            runCatching { Log.e(TAG, "Google Maps grounding timed out", e) }
             Result.failure(IllegalStateException("Google Maps lookup timed out after 60 seconds."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Google Maps grounding failed", e)
+            recordCloudFailure()
+            runCatching { Log.e(TAG, "Google Maps grounding failed", e) }
             Result.failure(e)
         }
+    }
+
+    private fun buildLocalOfflineThreatIntel(query: String): ThreatIntelResult {
+        val oui = OuiVendorDatabase.lookup(query)
+        val qLower = query.lowercaseUs()
+        val matchingSigs = activeSignaturesProvider().filter { sig ->
+            sig.name.lowercaseUs().contains(qLower) ||
+                sig.wirelessSignatureHint.lowercaseUs().contains(qLower) ||
+                sig.cameraAppearance.lowercaseUs().contains(qLower)
+        }.take(3)
+
+        val answer = buildString {
+            append("Offline Local Hardware Intel for \"$query\":\n")
+            if (oui != null) {
+                append("• OUI Vendor Match: ${oui.vendorName} (${if (oui.isCameraOrSurveillanceVendor) "Known Camera / Surveillance Hardware" else "General Consumer Hardware"}).\n")
+            }
+            if (matchingSigs.isNotEmpty()) {
+                append("• Matching Local Catalog Profiles:\n")
+                matchingSigs.forEach { sig ->
+                    append("  - ${sig.name} [${sig.threatLevel}]: ${sig.inspectionChecklist}\n")
+                }
+            }
+            if (oui == null && matchingSigs.isEmpty()) {
+                append("• No exact offline OUI or local catalog match found. Reconnect to run live Google Search grounding, or verify physically with IR/strobe glint and magnetometer sweeps.")
+            }
+        }
+        return ThreatIntelResult(
+            answerText = answer.trim(),
+            searchQueries = listOf(query),
+            sources = emptyList(),
+            isOfflineFallback = true
+        )
     }
 
     private fun scaleBitmapUnderLimit(source: Bitmap, maxDimension: Int): Bitmap {
@@ -527,24 +835,83 @@ class AiObjectRecognitionService {
 
     companion object {
         private const val TAG = "AiRecognitionService"
+        const val MODEL_FLASH_DEEP = "gemini-3.8-flash"
+        const val MODEL_FLASH_LITE = "gemini-3.5-flash-lite"
+        const val BASE_BACKOFF_MS = 5_000L
+        const val MAX_BACKOFF_MS = 60_000L
+        private const val VISION_TIMEOUT_MS = 45_000L
+        private const val CROP_TIMEOUT_MS = 20_000L
+        private const val GROUNDED_TIMEOUT_MS = 60_000L
 
         /**
-         * Pure JSON parser for Gemini Vision structured output supporting both native `0..1000`
-         * integer coordinates and legacy `0.0..1.0` float coordinates, with strict sanity filtering
-         * against empty/degenerate boxes and non-object filler responses.
+         * Authoritative model-routing resolver wiring `AUTO_HYBRID` to `gemini-3.5-flash-lite`
+         * for continuous live sweeps and `gemini-3.8-flash` (`ThinkingLevel.LOW`) for manual deep scans.
+         */
+        fun resolveUseFastModel(
+            precisionMode: AiModelPrecisionMode,
+            cadenceMode: AiScanCadenceMode,
+            isContinuousBackground: Boolean
+        ): Boolean = when (precisionMode) {
+            AiModelPrecisionMode.GEMINI_LITE_TURBO -> true
+            AiModelPrecisionMode.GEMINI_FLASH_DEEP -> false
+            AiModelPrecisionMode.AUTO_HYBRID -> isContinuousBackground && cadenceMode.useFastModel
+        }
+
+        /**
+         * Strips markdown code fences (```` ```json ... ``` ````) and extracts the outermost JSON
+         * object substring so wrapped model responses never fail JSON parsing.
+         */
+        fun extractJsonObjectString(raw: String): String {
+            var trimmed = raw.trim()
+            if (trimmed.startsWith("```")) {
+                val firstNewline = trimmed.indexOf('\n')
+                if (firstNewline >= 0) {
+                    trimmed = trimmed.substring(firstNewline + 1)
+                }
+                val closingFence = trimmed.lastIndexOf("```")
+                if (closingFence >= 0) {
+                    trimmed = trimmed.substring(0, closingFence)
+                }
+                trimmed = trimmed.trim()
+            }
+            val startBrace = trimmed.indexOf('{')
+            val endBrace = trimmed.lastIndexOf('}')
+            return if (startBrace >= 0 && endBrace > startBrace) {
+                trimmed.substring(startBrace, endBrace + 1)
+            } else {
+                trimmed
+            }
+        }
+
+        /**
+         * Safe JSON string extractor guarding against Android `JSONObject.optString` returning
+         * the literal string `"null"` for JSON `null` values.
+         */
+        private fun JSONObject.optCleanString(key: String, fallback: String = ""): String {
+            if (!has(key) || isNull(key)) return fallback
+            val value = optString(key, fallback).trim()
+            return if (value.isEmpty() || value.equals("null", ignoreCase = true)) fallback else value
+        }
+
+        /**
+         * Fence-tolerant, NaN/`"null"`-safe JSON parser for Gemini Vision structured output
+         * supporting both native `0..1000` integer coordinates and legacy `0.0..1.0` float
+         * coordinates, with strict sanity filtering against empty/degenerate boxes and placeholders.
          */
         fun parseVisionResponseJson(
             jsonString: String,
             roomLocation: String,
             cameraZoomRatio: Float = 1.0f
         ): Pair<String, List<AiRecognizedDevice>> {
-            val root = JSONObject(jsonString)
+            val cleanJson = extractJsonObjectString(jsonString)
+            val root = runCatching { JSONObject(cleanJson) }.getOrNull()
+                ?: return Pair("Unable to parse vision response.", emptyList())
             val arr = root.optJSONArray("detections")
             val list = mutableListOf<AiRecognizedDevice>()
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val rawName = obj.optString("objectName", "").trim()
+                    val rawName = obj.optCleanString("objectName")
                     if (rawName.isBlank() || isNonDetectionPlaceholder(rawName)) continue
 
                     val confidence = obj.optInt("confidence", 0).coerceIn(0, 100)
@@ -555,8 +922,8 @@ class AiObjectRecognitionService {
                     val rawXMaxVal = obj.optDouble("boxXMax", Double.NaN)
                     val rawYMaxVal = obj.optDouble("boxYMax", Double.NaN)
 
-                    // Determine if model returned 0..1000 coordinates or 0..1 coordinates
-                    val coords = listOf(rawXMinVal, rawYMinVal, rawXMaxVal, rawYMaxVal).filter { !it.isNaN() }
+                    val coords = listOf(rawXMinVal, rawYMinVal, rawXMaxVal, rawYMaxVal)
+                        .filter { !it.isNaN() && !it.isInfinite() }
                     val isThousandScale = coords.any { it > 1.05 }
 
                     var xMin = normalizeCoord(rawXMinVal, isThousandScale, 0.35f)
@@ -581,18 +948,26 @@ class AiObjectRecognitionService {
                         yMax = (mid + 0.05f).coerceIn(yMin + 0.05f, 0.99f)
                     }
 
-                    // Reject bogus full-frame low-confidence hallucination boxes covering almost the entire screen
                     val boxArea = (xMax - xMin) * (yMax - yMin)
                     if (boxArea > 0.92f && confidence < 85) continue
 
-                    val estRange = obj.optDouble("estimatedRangeMeters", (2.0 / cameraZoomRatio.coerceAtLeast(1f)))
-                        .toFloat().coerceIn(0.2f, 15.0f)
-                    val matchedId = obj.optString("matchedSignatureId", "").trim()
-                        .takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) && !it.equals("null", ignoreCase = true) }
+                    val rawRange = if (obj.has("estimatedRangeMeters") && !obj.isNull("estimatedRangeMeters")) {
+                        obj.optDouble("estimatedRangeMeters", Double.NaN)
+                    } else {
+                        Double.NaN
+                    }
+                    val estRange = if (rawRange.isNaN() || rawRange.isInfinite() || rawRange <= 0.0) {
+                        0f
+                    } else {
+                        rawRange.toFloat().coerceIn(0.2f, 15.0f)
+                    }
 
-                    val rawCategory = obj.optString("deviceCategory", "CONSUMER_ELECTRONICS").trim().uppercase(Locale.US)
+                    val matchedId = obj.optCleanString("matchedSignatureId")
+                        .takeIf { it.isNotEmpty() && !it.equals("none", ignoreCase = true) }
+
+                    val rawCategory = obj.optCleanString("deviceCategory", "CONSUMER_ELECTRONICS").uppercaseUs()
                     val inferredCategory = inferCameraCategory(rawName, rawCategory)
-                    val rawThreat = obj.optString("threatLevel", "").trim().uppercase(Locale.US)
+                    val rawThreat = obj.optCleanString("threatLevel").uppercaseUs()
                     val resolvedThreat = when {
                         rawThreat in setOf("LOW", "MEDIUM", "HIGH", "CRITICAL") -> rawThreat
                         inferredCategory == "HIDDEN_CAMERA" || inferredCategory == "LISTENING_DEVICE" -> "CRITICAL"
@@ -603,11 +978,11 @@ class AiObjectRecognitionService {
                     list.add(
                         AiRecognizedDevice(
                             objectName = rawName,
-                            concealmentHost = obj.optString("concealmentHost", roomLocation).ifBlank { roomLocation },
+                            concealmentHost = obj.optCleanString("concealmentHost", roomLocation).ifBlank { roomLocation },
                             threatLevel = resolvedThreat,
                             confidence = confidence,
-                            explanation = obj.optString("explanation", "Visual camera/device match confirmed in live frame."),
-                            mitigationStep = obj.optString("mitigationStep", "Inspect lens orientation, status LED, and power cable."),
+                            explanation = obj.optCleanString("explanation", "Visual camera/device match confirmed in live frame."),
+                            mitigationStep = obj.optCleanString("mitigationStep", "Inspect lens orientation, status LED, and power cable."),
                             boxCenterX = ((xMin + xMax) * 0.5f).coerceIn(0.04f, 0.96f),
                             boxCenterY = ((yMin + yMax) * 0.5f).coerceIn(0.04f, 0.96f),
                             boxXMin = xMin,
@@ -615,14 +990,14 @@ class AiObjectRecognitionService {
                             boxXMax = xMax,
                             boxYMax = yMax,
                             isLiveTracked = false,
-                            electronicSignature = obj.optString("electronicSignature", "Active Optical / Electronic Hardware"),
-                            shapeProfile = obj.optString("shapeProfile", "Camera / Device Housing"),
-                            irSignalStatus = obj.optString("irSignalStatus", "Passive / No Visible IR"),
-                            glintSignature = obj.optString("glintSignature", "Optical Lens / Housing"),
+                            electronicSignature = obj.optCleanString("electronicSignature", "Active Optical / Electronic Hardware"),
+                            shapeProfile = obj.optCleanString("shapeProfile", "Camera / Device Housing"),
+                            irSignalStatus = obj.optCleanString("irSignalStatus", "Passive / No Visible IR"),
+                            glintSignature = obj.optCleanString("glintSignature", "Optical Lens / Housing"),
                             estimatedRangeMeters = estRange,
                             matchedSignatureId = matchedId,
                             deviceCategory = inferredCategory,
-                            cameraVisualCues = obj.optString("cameraVisualCues", "")
+                            cameraVisualCues = obj.optCleanString("cameraVisualCues")
                         )
                     )
                 }
@@ -638,7 +1013,7 @@ class AiObjectRecognitionService {
                     "Detected ${list.size} device${if (list.size == 1) "" else "s"} in $roomLocation."
                 }
             }
-            val summary = root.optString("sceneSummary", "").trim().ifBlank { defaultSummary }
+            val summary = root.optCleanString("sceneSummary").ifBlank { defaultSummary }
             return summary to list
         }
 
@@ -649,8 +1024,9 @@ class AiObjectRecognitionService {
         }
 
         private fun isNonDetectionPlaceholder(name: String): Boolean {
-            val lower = name.lowercase(Locale.US)
+            val lower = name.lowercaseUs()
             return lower == "none" ||
+                lower == "null" ||
                 lower == "no camera" ||
                 lower == "no cameras" ||
                 lower == "nothing detected" ||
@@ -674,7 +1050,7 @@ class AiObjectRecognitionService {
             ) {
                 return rawCategory
             }
-            val lower = name.lowercase(Locale.US)
+            val lower = name.lowercaseUs()
             return when {
                 lower.contains("pinhole") || lower.contains("hidden") || lower.contains("covert") || lower.contains("spy") -> "HIDDEN_CAMERA"
                 lower.contains("security") || lower.contains("cctv") || lower.contains("dome") ||
@@ -686,13 +1062,8 @@ class AiObjectRecognitionService {
             }
         }
 
-        /**
-         * Returns `true` when a Pass-1 camera/surveillance detection is either small/distant
-         * (`boxArea < 4.5%` of frame) or borderline confidence (`58..76%`) and warrants a zoomed
-         * Pass-2 ROI crop confirmation.
-         */
         fun needsCropReVerification(device: AiRecognizedDevice): Boolean {
-            val cat = device.deviceCategory.uppercase(Locale.US)
+            val cat = device.deviceCategory.uppercaseUs()
             val isCameraOrBug = cat in setOf("SECURITY_CAMERA", "HIDDEN_CAMERA", "LISTENING_DEVICE") ||
                 device.objectName.contains("cam", ignoreCase = true) ||
                 device.objectName.contains("lens", ignoreCase = true) ||
@@ -707,10 +1078,6 @@ class AiObjectRecognitionService {
             return isSmallDistant || isBorderlineConfidence
         }
 
-        /**
-         * Computes an expanded pixel crop [Rect] around [device]'s normalized bounding box so the
-         * Pass-2 zoom verification sees both the candidate lens and its surrounding mounting context.
-         */
         fun computeExpandedCropRect(
             bitmapWidth: Int,
             bitmapHeight: Int,
@@ -744,37 +1111,33 @@ class AiObjectRecognitionService {
             return Rect(left, top, right, bottom)
         }
 
-        /**
-         * Pure parser for Pass-2 zoomed crop verification JSON.
-         * Returns `null` if the close-up rejected the candidate as a false positive, or returns an
-         * upgraded [AiRecognizedDevice] if confirmed.
-         */
         fun parseCropVerificationJson(
             jsonString: String,
             original: AiRecognizedDevice
         ): AiRecognizedDevice? {
-            val root = JSONObject(jsonString)
+            val cleanJson = extractJsonObjectString(jsonString)
+            val root = JSONObject(cleanJson)
             val confirmed = root.optBoolean("confirmed", false)
             if (!confirmed) return null
 
             val refinedConf = root.optInt("refinedConfidence", original.confidence).coerceIn(0, 99)
             if (refinedConf < 55) return null
 
-            val refinedName = root.optString("refinedName", "").trim()
+            val refinedName = root.optCleanString("refinedName")
                 .takeIf { it.isNotBlank() && !isNonDetectionPlaceholder(it) }
                 ?: original.objectName
 
-            val rawCat = root.optString("deviceCategory", original.deviceCategory).trim().uppercase(Locale.US)
+            val rawCat = root.optCleanString("deviceCategory", original.deviceCategory).uppercaseUs()
             val resolvedCat = inferCameraCategory(refinedName, rawCat)
 
-            val rawThreat = root.optString("threatLevel", original.threatLevel).trim().uppercase(Locale.US)
+            val rawThreat = root.optCleanString("threatLevel", original.threatLevel).uppercaseUs()
             val resolvedThreat = if (rawThreat in setOf("LOW", "MEDIUM", "HIGH", "CRITICAL")) {
                 rawThreat
             } else {
                 original.threatLevel
             }
 
-            val evidence = root.optString("visualEvidence", "").trim()
+            val evidence = root.optCleanString("visualEvidence")
             val updatedExplanation = buildString {
                 if (evidence.isNotBlank()) {
                     append(evidence)

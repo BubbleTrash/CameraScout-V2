@@ -4,8 +4,11 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Rect
 import androidx.camera.core.ImageProxy
+import com.example.data.ai.OpticalFrame
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -13,11 +16,10 @@ import kotlin.math.roundToInt
 /**
  * Thread-safe, zero-idle-allocation on-demand CameraX frame capture helper.
  *
- * Instead of relying on `PreviewView.bitmap` (which can return `null` on `SurfaceView` or during
- * surface transitions and previously fell back to fake drawn placeholder bitmaps), this buffer
- * captures the very next real camera `ImageProxy` inside `ImageAnalysis`, rotates it to match
+ * Captures the very next real camera `ImageProxy` inside `ImageAnalysis`, rotates it to match
  * screen orientation, mirrors front-camera feeds, center-crops it to the exact `PreviewView`
- * `FILL_CENTER` aspect ratio, and verifies the image is not blank before returning it to Gemini Vision.
+ * `FILL_CENTER` aspect ratio, verifies the image is not blank, and recycles any orphaned bitmap
+ * deterministically on timeout or coroutine cancellation.
  */
 class CameraFrameCaptureBuffer {
 
@@ -77,7 +79,8 @@ class CameraFrameCaptureBuffer {
     /**
      * Suspends until the next real CameraX `ImageAnalysis` frame is captured, rotated, and
      * center-cropped to [viewportAspectRatio] (width / height of the visible `PreviewView`).
-     * Returns `null` if no valid camera frame arrives within [timeoutMs].
+     * Returns `null` if no valid camera frame arrives within [timeoutMs] and recycles any late
+     * bitmap on cancellation to guarantee zero bitmap leaks.
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     suspend fun captureNextFrame(
@@ -91,32 +94,129 @@ class CameraFrameCaptureBuffer {
             useFrontCamera = useFrontCamera,
             deferred = deferred
         )
-        pendingCapture.getAndSet(req)?.deferred?.cancel()
-        val result = withTimeoutOrNull(timeoutMs) {
-            deferred.await()
-        }
-        if (result == null) {
-            pendingCapture.compareAndSet(req, null)
-            deferred.cancel()
-            // Handle the microsecond race where onAnalyzerFrame completed just as timeout fired
-            if (deferred.isCompleted && !deferred.isCancelled) {
-                val lateBitmap = deferred.getCompleted()
-                if (lateBitmap != null && !lateBitmap.isRecycled) {
-                    return lateBitmap
+        cancelAndRecycle(pendingCapture.getAndSet(req))
+        try {
+            val result = withTimeoutOrNull(timeoutMs) {
+                deferred.await()
+            }
+            if (result == null) {
+                pendingCapture.compareAndSet(req, null)
+                deferred.cancel()
+                if (deferred.isCompleted && !deferred.isCancelled) {
+                    val lateBitmap = runCatching { deferred.getCompleted() }.getOrNull()
+                    if (lateBitmap != null && !lateBitmap.isRecycled) {
+                        return lateBitmap
+                    }
                 }
             }
+            return result
+        } catch (ce: CancellationException) {
+            pendingCapture.compareAndSet(req, null)
+            cancelAndRecycle(req)
+            throw ce
         }
-        return result
     }
 
     /**
-     * Cancels any waiting capture request (for example when the camera screen is disposed).
+     * Cancels any waiting capture request (for example when the camera screen is disposed) and
+     * recycles any bitmap that completed concurrently.
      */
     fun cancelPending() {
-        pendingCapture.getAndSet(null)?.deferred?.cancel()
+        cancelAndRecycle(pendingCapture.getAndSet(null))
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private fun cancelAndRecycle(pending: PendingCapture?) {
+        if (pending == null) return
+        if (pending.deferred.isCompleted && !pending.deferred.isCancelled) {
+            val bmp = runCatching { pending.deferred.getCompleted() }.getOrNull()
+            if (bmp != null && !bmp.isRecycled) {
+                bmp.recycle()
+            }
+        } else {
+            pending.deferred.complete(null)
+        }
     }
 
     companion object {
+        /**
+         * Encodes [bitmap] to compressed JPEG bytes under [maxDimension], recycling any temporary
+         * scaled bitmap cleanly.
+         */
+        fun encodeBitmapToJpeg(
+            bitmap: Bitmap,
+            maxDimension: Int = 1024,
+            quality: Int = 85
+        ): ByteArray {
+            if (bitmap.isRecycled) return ByteArray(0)
+            val width = bitmap.width
+            val height = bitmap.height
+            val target = if (width <= maxDimension && height <= maxDimension) {
+                bitmap
+            } else {
+                val ratio = width.toFloat() / height.coerceAtLeast(1).toFloat()
+                val (tw, th) = if (width > height) {
+                    maxDimension to (maxDimension / ratio).toInt().coerceAtLeast(1)
+                } else {
+                    (maxDimension * ratio).toInt().coerceAtLeast(1) to maxDimension
+                }
+                Bitmap.createScaledBitmap(bitmap, tw, th, true)
+            }
+            return try {
+                val baos = ByteArrayOutputStream()
+                target.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(40, 100), baos)
+                baos.toByteArray()
+            } finally {
+                if (target !== bitmap && !target.isRecycled) {
+                    target.recycle()
+                }
+            }
+        }
+
+        /**
+         * Copies a CameraX YUV_420_888 [ImageProxy] into a detached pure-Kotlin [OpticalFrame]
+         * snapshot for hardware-synced strobe or vision processing.
+         */
+        fun extractOpticalFrame(
+            proxy: ImageProxy,
+            useFrontCamera: Boolean,
+            torchActive: Boolean
+        ): OpticalFrame? {
+            return try {
+                val yPlane = proxy.planes.firstOrNull() ?: return null
+                val uPlane = proxy.planes.getOrNull(1)
+                val vPlane = proxy.planes.getOrNull(2)
+
+                val yBuf = yPlane.buffer.duplicate().apply { rewind() }
+                val yBytes = ByteArray(yBuf.remaining()).also { yBuf.get(it) }
+
+                val uBytes = uPlane?.buffer?.duplicate()?.apply { rewind() }?.let { buf ->
+                    ByteArray(buf.remaining()).also { buf.get(it) }
+                } ?: ByteArray(0)
+
+                val vBytes = vPlane?.buffer?.duplicate()?.apply { rewind() }?.let { buf ->
+                    ByteArray(buf.remaining()).also { buf.get(it) }
+                } ?: ByteArray(0)
+
+                OpticalFrame(
+                    width = proxy.width,
+                    height = proxy.height,
+                    yPlane = yBytes,
+                    uPlane = uBytes,
+                    vPlane = vBytes,
+                    yRowStride = yPlane.rowStride,
+                    uvRowStride = uPlane?.rowStride ?: 0,
+                    uvPixelStride = uPlane?.pixelStride ?: 1,
+                    rotationDegrees = proxy.imageInfo.rotationDegrees,
+                    isFrontCamera = useFrontCamera,
+                    timestampNs = proxy.imageInfo.timestamp,
+                    torchActive = torchActive
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
         /**
          * Pure geometric helper computing the exact pixel crop [Rect] that matches CameraX
          * `PreviewView.ScaleType.FILL_CENTER` when projecting a [sourceWidth]x[sourceHeight]
@@ -136,12 +236,10 @@ class CameraFrameCaptureBuffer {
                 return Rect(0, 0, sourceWidth, sourceHeight)
             }
             return if (srcAspect > viewportAspectRatio) {
-                // Source is wider than viewport: keep full height, crop left & right symmetrically
                 val cropW = (sourceHeight * viewportAspectRatio).roundToInt().coerceIn(1, sourceWidth)
                 val left = ((sourceWidth - cropW) / 2).coerceIn(0, sourceWidth - cropW)
                 Rect(left, 0, left + cropW, sourceHeight)
             } else {
-                // Source is taller than viewport: keep full width, crop top & bottom symmetrically
                 val cropH = (sourceWidth / viewportAspectRatio).roundToInt().coerceIn(1, sourceHeight)
                 val top = ((sourceHeight - cropH) / 2).coerceIn(0, sourceHeight - cropH)
                 Rect(0, top, sourceWidth, top + cropH)
@@ -212,7 +310,6 @@ class CameraFrameCaptureBuffer {
             if (samples == 0) return false
             val meanLuma = sumLuma.toFloat() / samples.toFloat()
             val dynamicRange = maxLuma - minLuma
-            // Accept dark night-vision scenes as long as they aren't a completely dead 0-value buffer
             return meanLuma >= 2.5f || dynamicRange >= 6
         }
 

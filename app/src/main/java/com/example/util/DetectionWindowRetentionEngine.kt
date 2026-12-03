@@ -106,20 +106,26 @@ class DetectionWindowRetentionEngine(
         }
 
         /**
-         * Generates clean, ascending zoom preset chips tailored to the active camera hardware's
-         * actual [maxZoomRatio] (e.g., 1x on fixed front lenses, 1x/2x/3.5x/5x on standard lenses,
-         * and 1x/2x/5x/8x or 10x on telephoto flagships).
+         * Generates clean, strictly ascending zoom preset chips tailored to the active camera
+         * hardware's actual [maxZoomRatio] without ever throwing on `[2.6f, 3.0f)`, `NaN`, or
+         * extreme values.
          */
         fun buildHardwareZoomPresets(maxZoomRatio: Float): List<Pair<Float, String>> {
-            val maxZ = maxZoomRatio.coerceIn(1.0f, 10.0f)
+            val finiteMax = if (maxZoomRatio.isNaN() || maxZoomRatio.isInfinite()) 1.0f else maxZoomRatio
+            val maxZ = finiteMax.coerceIn(1.0f, 10.0f)
             if (maxZ < 1.25f) return listOf(1.0f to "1x")
             if (maxZ < 2.6f) {
                 val topLabel = formatZoomLabel(maxZ)
                 return listOf(1.0f to "1x", maxZ to topLabel)
             }
+            if (maxZ < 3.2f) {
+                val topLabel = formatZoomLabel(maxZ)
+                return listOf(1.0f to "1x", 2.0f to "2x", maxZ to topLabel)
+            }
             if (maxZ < 6.0f) {
                 val mid = ((maxZ * 0.7f) * 2f).toInt() / 2f
-                val midClamped = mid.coerceIn(2.5f, maxZ - 0.5f)
+                val upperBound = (maxZ - 0.5f).coerceAtLeast(2.5f)
+                val midClamped = mid.coerceIn(2.5f, upperBound)
                 val midLabel = formatZoomLabel(midClamped)
                 val topLabel = formatZoomLabel(maxZ)
                 return listOf(1.0f to "1x", 2.0f to "2x", midClamped to midLabel, maxZ to topLabel)

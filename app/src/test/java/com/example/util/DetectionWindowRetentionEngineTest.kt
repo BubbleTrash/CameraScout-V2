@@ -202,4 +202,22 @@ class DetectionWindowRetentionEngineTest {
             Locale.setDefault(original)
         }
     }
+
+    @Test
+    fun hardwareZoomPresetsNeverCrashOnMidRange2_6To3_0OrNonFiniteInputs() {
+        val edgeValues = listOf(2.6f, 2.75f, 2.8f, 2.95f, 2.99f, 3.0f, 3.19f, 3.2f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, -4f, 0f)
+        for (maxZ in edgeValues) {
+            val presets = DetectionWindowRetentionEngine.buildHardwareZoomPresets(maxZ)
+            assertTrue("Expected at least 1 preset for $maxZ", presets.isNotEmpty())
+            assertEquals("First preset must always be 1x for $maxZ", 1.0f, presets.first().first, 0.001f)
+            for (i in 1 until presets.size) {
+                assertTrue(
+                    "Presets for $maxZ must be strictly ascending: $presets",
+                    presets[i].first > presets[i - 1].first
+                )
+            }
+        }
+        val p28 = DetectionWindowRetentionEngine.buildHardwareZoomPresets(2.8f)
+        assertEquals(listOf("1x", "2x", "2.8x"), p28.map { it.second })
+    }
 }

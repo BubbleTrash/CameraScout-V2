@@ -6,27 +6,35 @@ import com.example.data.model.AiDetectorSettings
 import com.example.data.model.AiRecognizedDevice
 import com.example.data.model.OpticalAnomalyPoint
 import com.example.data.model.SensorSnapshot
+import com.example.data.model.ThreatLevel
 import com.example.data.model.WirelessSignalItem
-import java.util.Locale
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Pure-Kotlin authoritative multi-modal fusion engine.
+ * Pure-Kotlin authoritative multi-modal fusion engine (M4).
  *
- * ANTI-FALSE-POSITIVE ARCHITECTURE:
- * - Gemini AI Vision (`geminiRawList`) is the sole authoritative source for semantic object
- *   detections (visible working security cameras, hidden cameras, listening devices, electronics).
- * - Unverified 30 FPS luminance-gradient contours (`mlKitList`) are NEVER emitted standalone as
- *   phantom devices on the HUD.
- * - When `enableOnDeviceMotionTracking` is enabled and a 30 FPS contour genuinely overlaps an
- *   active Gemini box (`IoU >= 0.25` and center distance `<= 0.18`), it gently anchors/smooths
- *   the Gemini box (`70% Gemini + 30% tracked`) without distorting Gemini's localization.
- * - Confirmed optical IR/glint crosshairs and elevated EM/RF telemetry annotate overlapping AI
- *   detections with live sensor lock badges.
+ * Combines semantic AI Vision (or corroborated [OnDeviceVisionFallback]) detections, 30 FPS spatial
+ * motion anchors, optical IR/glint locks, 3-axis magnetometer anomalies, suspicious RF spectrum
+ * signals, and active Room [DeviceSignatureEntity] entries.
+ *
+ * M4 Fixes:
+ * 1. **Working RF corroboration branch**: Suspicious/high-threat wireless signals actively annotate
+ *    `electronicSignature` and boost confidence even when magnetometer readings are at baseline.
+ * 2. **Strict `CONCEALMENT_HOSTS` filter**: Filters genuinely to cameras, bugs, high/critical
+ *    threats, or known concealment host fixtures (smoke detectors, chargers, outlets, clocks,
+ *    vents, mirrors, PIR sensors) instead of passing every object with a non-blank room name.
+ * 3. **Active-only catalog hydration**: Muted signatures never hydrate fused detections.
  */
 object LiveObjectFusionEngine {
+
+    private val CONCEALMENT_HOST_KEYWORDS = listOf(
+        "smoke", "detector", "charger", "usb", "outlet", "socket", "clock", "vent",
+        "grille", "mirror", "pir", "motion", "thermostat", "hook", "screw", "alarm",
+        "diffuser", "bulb", "power strip", "adapter", "bezel", "sprinkler", "peephole",
+        "sensor", "picture frame", "tissue box", "air freshener"
+    )
 
     fun fuse(
         geminiRawList: List<AiRecognizedDevice>,
@@ -55,21 +63,34 @@ object LiveObjectFusionEngine {
             emptyList()
         }
 
-        val topWifi = wirelessSignals.firstOrNull()
-        val liveEmSignature = when {
-            magSnap.deltaUt >= 18f ->
-                "${magSnap.signatureType.label} (${String.format(Locale.US, "%.0f", magSnap.magnitudeUt)} µT)"
-            topWifi != null ->
-                "RF ${topWifi.protocol} (${topWifi.rssiDbm} dBm • ${topWifi.vendorHint})"
-            else -> null
+        val enabledSignatures = activeSignatures.filter { it.isActiveInDetector }
+        val magCorroborated = magSnap.deltaUt >= 18f
+        val corroboratedRf = wirelessSignals
+            .sortedWith(
+                compareByDescending<WirelessSignalItem> { ThreatLevel.fromCode(it.threatLevel).severityRank }
+                    .thenByDescending { it.rssiDbm }
+            )
+            .firstOrNull { sig ->
+                ThreatLevel.fromCode(sig.threatLevel).severityRank >= ThreatLevel.HIGH.severityRank ||
+                    sig.protocol.contains("Tracker", ignoreCase = true) ||
+                    (sig.isHiddenSsid && sig.rssiDbm >= -55)
+            }
+
+        val magSignatureLabel = if (magCorroborated) {
+            "${magSnap.signatureType.label} (${magSnap.magnitudeUt.formatUs(0)} µT)"
+        } else {
+            null
+        }
+        val rfSignatureLabel = corroboratedRf?.let { rf ->
+            "RF ${rf.protocol} (${rf.rssiDbm} dBm • ${rf.vendorHint})"
         }
 
         val usedTrackIndices = mutableSetOf<Int>()
         val merged = mutableListOf<AiRecognizedDevice>()
 
         for (gem in geminiList) {
-            val hydratedGem = if (settings.enableSignatureDbMatching && activeSignatures.isNotEmpty() && gem.matchedSignatureId == null) {
-                DeviceSignatureMatcher.hydrateAiDetectionWithCatalog(gem, activeSignatures)
+            val hydratedGem = if (settings.enableSignatureDbMatching && enabledSignatures.isNotEmpty() && gem.matchedSignatureId == null) {
+                DeviceSignatureMatcher.hydrateAiDetectionWithCatalog(gem, enabledSignatures)
             } else {
                 gem
             }
@@ -93,7 +114,6 @@ object LiveObjectFusionEngine {
             val stabilized = if (bestTrackIdx >= 0) {
                 usedTrackIndices.add(bestTrackIdx)
                 val tr = activeTrackedList[bestTrackIdx]
-                // Blend 70% authoritative Gemini box + 30% live motion anchor to prevent coarse grid drift
                 val bxMin = (hydratedGem.boxXMin * 0.70f + tr.boxXMin * 0.30f).coerceIn(0.01f, 0.90f)
                 val byMin = (hydratedGem.boxYMin * 0.70f + tr.boxYMin * 0.30f).coerceIn(0.01f, 0.90f)
                 val bxMax = (hydratedGem.boxXMax * 0.70f + tr.boxXMax * 0.30f).coerceIn(bxMin + 0.05f, 0.99f)
@@ -118,16 +138,25 @@ object LiveObjectFusionEngine {
                 hypot(it.normalizedX - stabilized.boxCenterX, it.normalizedY - stabilized.boxCenterY) <= 0.22f
             }
 
-            val boostedConfidence = if (nearbySpot != null) {
-                (stabilized.confidence + 4).coerceAtMost(99)
-            } else {
-                stabilized.confidence
+            val isSurveillanceCandidate = stabilized.deviceCategory.uppercaseUs() in setOf(
+                "SECURITY_CAMERA", "HIDDEN_CAMERA", "LISTENING_DEVICE", "TRACKER_RF_BUG"
+            )
+            val rfBoost = if (corroboratedRf != null && isSurveillanceCandidate) 3 else 0
+            val opticalBoost = if (nearbySpot != null) 4 else 0
+            val boostedConfidence = (stabilized.confidence + opticalBoost + rfBoost).coerceAtMost(99)
+
+            val resolvedElectronicSignature = when {
+                magSignatureLabel != null && rfSignatureLabel != null && isSurveillanceCandidate ->
+                    "$magSignatureLabel • $rfSignatureLabel"
+                magSignatureLabel != null -> magSignatureLabel
+                rfSignatureLabel != null && isSurveillanceCandidate -> rfSignatureLabel
+                else -> stabilized.electronicSignature
             }
 
             merged.add(
                 stabilized.copy(
                     confidence = boostedConfidence,
-                    electronicSignature = if (magSnap.deltaUt >= 18f && liveEmSignature != null) liveEmSignature else stabilized.electronicSignature,
+                    electronicSignature = resolvedElectronicSignature,
                     irSignalStatus = if (nearbySpot?.signatureKind == "IR_SIGNAL") "Active 850/940nm IR Locked" else stabilized.irSignalStatus,
                     glintSignature = if (nearbySpot?.signatureKind == "CAMERA_GLINT") "Pinpoint Lens Glint Locked" else stabilized.glintSignature
                 )
@@ -146,7 +175,7 @@ object LiveObjectFusionEngine {
             .take(settings.maxLabelsOnScreen)
     }
 
-    private fun categoryPriority(category: String): Int = when (category.uppercase(Locale.US)) {
+    private fun categoryPriority(category: String): Int = when (category.uppercaseUs()) {
         "HIDDEN_CAMERA" -> 4
         "SECURITY_CAMERA" -> 3
         "LISTENING_DEVICE", "TRACKER_RF_BUG" -> 2
@@ -168,13 +197,13 @@ object LiveObjectFusionEngine {
         return (interArea / union).coerceIn(0f, 1f)
     }
 
-    private fun matchesTargetFilter(
+    internal fun matchesTargetFilter(
         dev: AiRecognizedDevice,
         filter: AiDetectionTargetFilter
     ): Boolean = when (filter) {
         AiDetectionTargetFilter.ALL_FIXTURES -> true
         AiDetectionTargetFilter.CAMERAS_AND_BUGS_ONLY ->
-            dev.deviceCategory.uppercase(Locale.US) in setOf(
+            dev.deviceCategory.uppercaseUs() in setOf(
                 "SECURITY_CAMERA",
                 "HIDDEN_CAMERA",
                 "LISTENING_DEVICE",
@@ -188,13 +217,43 @@ object LiveObjectFusionEngine {
                 dev.objectName.contains("listen", ignoreCase = true) ||
                 dev.objectName.contains("pinhole", ignoreCase = true) ||
                 dev.objectName.contains("record", ignoreCase = true) ||
-                dev.threatLevel.uppercase(Locale.US) in setOf("HIGH", "CRITICAL")
-        AiDetectionTargetFilter.CONCEALMENT_HOSTS ->
-            dev.deviceCategory.uppercase(Locale.US) in setOf("SECURITY_CAMERA", "HIDDEN_CAMERA", "LISTENING_DEVICE") ||
-                dev.threatLevel.uppercase(Locale.US) in setOf("MEDIUM", "HIGH", "CRITICAL") ||
-                dev.concealmentHost.isNotBlank()
+                dev.threatLevel.uppercaseUs() in setOf("HIGH", "CRITICAL")
+        AiDetectionTargetFilter.CONCEALMENT_HOSTS -> {
+            val cat = dev.deviceCategory.uppercaseUs()
+            val threat = dev.threatLevel.uppercaseUs()
+            val combinedText = "${dev.objectName} ${dev.concealmentHost}".lowercaseUs()
+            cat in setOf("SECURITY_CAMERA", "HIDDEN_CAMERA", "LISTENING_DEVICE", "TRACKER_RF_BUG") ||
+                threat in setOf("HIGH", "CRITICAL") ||
+                CONCEALMENT_HOST_KEYWORDS.any { kw -> combinedText.contains(kw) }
+        }
         AiDetectionTargetFilter.HIGH_THREAT_ONLY ->
-            dev.deviceCategory.uppercase(Locale.US) in setOf("SECURITY_CAMERA", "HIDDEN_CAMERA") ||
-                dev.threatLevel.uppercase(Locale.US) in setOf("HIGH", "CRITICAL")
+            dev.deviceCategory.uppercaseUs() in setOf("SECURITY_CAMERA", "HIDDEN_CAMERA") ||
+                dev.threatLevel.uppercaseUs() in setOf("HIGH", "CRITICAL")
     }
+}
+
+/**
+ * Instantiable M4 contract wrapper for dependency injection in `AppContainer` and ViewModels,
+ * delegating directly to [LiveObjectFusionEngine].
+ */
+class MultiModalFusionEngine {
+    fun fuse(
+        aiDetections: List<AiRecognizedDevice>,
+        motionAnchors: List<AiRecognizedDevice>,
+        opticalHotspots: List<OpticalAnomalyPoint>,
+        sensorSnapshot: SensorSnapshot,
+        wirelessSignals: List<WirelessSignalItem>,
+        settings: AiDetectorSettings,
+        activeSignatures: List<DeviceSignatureEntity>,
+        nowUptimeMs: Long
+    ): List<AiRecognizedDevice> = LiveObjectFusionEngine.fuse(
+        geminiRawList = aiDetections,
+        mlKitList = motionAnchors,
+        hotspots = opticalHotspots,
+        magSnap = sensorSnapshot,
+        wirelessSignals = wirelessSignals,
+        settings = settings,
+        activeSignatures = activeSignatures,
+        nowUptimeMs = nowUptimeMs
+    )
 }
