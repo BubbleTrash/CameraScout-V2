@@ -38,13 +38,34 @@ jobs:
         with:
           gemini_api_key: ${{ secrets.DEFAULT_GEMINI_PROJECT || secrets.DEFAULT_GEMENI_PROJECT }}
           gemini_model: 'gemini-4-neon'
+          settings: |
+            {
+              "experimental": {
+                "enableAgents": true
+              },
+              "agents": {
+                "overrides": {
+                  "codebase_investigator": {
+                    "enabled": true,
+                    "modelConfig": { "model": "gemini-4-neon" },
+                    "runConfig": { "maxTurns": 50, "maxTimeMinutes": 15 }
+                  },
+                  "generalist": {
+                    "enabled": true,
+                    "modelConfig": { "model": "gemini-4-neon" },
+                    "runConfig": { "maxTurns": 50, "maxTimeMinutes": 15 }
+                  }
+                }
+              }
+            }
           prompt: |
-            You are an autonomous coding agent working on CameraScout-V2.
+            You are an autonomous lead coding agent orchestrating work on CameraScout-V2.
 
             1. First, read GEMINI.md in the repository root and inspect recent git commits (including branch `revamp/camerascout-v2`) to understand the project architecture, rules, and where previous work left off.
-            2. Execute the user's request from the GitHub comment below.
-            3. Run any available tests or build checks to verify your changes.
-            4. Before finishing, update the "Current Progress & State" section in GEMINI.md with a concise summary of what you completed, which files changed, and the recommended next steps.
-            5. Commit all code changes along with the updated GEMINI.md to a new branch and open a pull request.
+            2. Spawn as many parallel subagents as needed for the job using both built-in subagents (`codebase_investigator`, `generalist`) and project specialists in `.gemini/agents/` (`android-implementer`, `test-engineer`, `security-r8-auditor`)—all using `gemini-4-neon`. Assign disjoint file scopes to parallel write subagents and coordinate Gradle runs so parallel tasks do not contend on the same build outputs.
+            3. Execute the user's request from the GitHub comment below.
+            4. Run available tests and build/security verification checks to confirm your changes.
+            5. Before finishing, update the "Current Progress & State" section in GEMINI.md with a concise summary of what you completed, which files changed, and the recommended next steps.
+            6. Commit all code changes along with the updated GEMINI.md (do NOT commit generated `.gemini/settings.json`, `.gemini/commands/`, or `.gemini/telemetry.log`) to a branch and open a pull request.
 
             User request: ${{ github.event.comment.body }}
