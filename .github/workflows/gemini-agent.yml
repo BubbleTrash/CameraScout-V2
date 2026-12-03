@@ -1,0 +1,35 @@
+name: Gemini Coding Agent
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+jobs:
+  gemini-agent:
+    if: |
+      contains(github.event.comment.body, '@gemini-cli') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run Gemini CLI Agent
+        uses: google-github-actions/run-gemini-cli@main
+        env:
+          GEMINI_API_KEY: ${{ secrets.DEFAULT_GEMENI_PROJECT }}
+        with:
+          gemini_model: 'gemini-2.5-pro'
+          prompt: |
+            You are an autonomous coding agent. Read the user's request in the GitHub comment below, explore the repository, make the requested code changes, run tests if available, and commit your changes to a new branch or open a pull request.
+            
+            User request: ${{ github.event.comment.body }}
+            
