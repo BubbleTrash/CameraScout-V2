@@ -1,12 +1,15 @@
 package com.example.data.ai
 
+import android.graphics.Bitmap
 import com.example.data.local.DeviceSignatureEntity
 import com.example.data.model.AiRecognizedDevice
 import com.example.data.model.ElectronicSignatureType
 import com.example.data.model.SensorSnapshot
 import com.example.data.model.ThreatLevel
 import com.example.util.DeviceSignatureMatcher
+import com.example.util.OfflineOpticalCameraClassifier
 import com.example.util.formatUs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -17,7 +20,8 @@ import kotlin.math.roundToInt
  * - Never invents detections on a quiet room with zero optical hotspots, baseline magnetics, and
  *   benign ambient RF — returns an empty list cleanly.
  * - Produces localized bounding boxes strictly from real optical IR/glint locks corroborated by
- *   active Room [DeviceSignatureEntity] entries, magnetometer flux/hum, and suspicious RF signals.
+ *   active Room [DeviceSignatureEntity] entries, magnetometer flux/hum, suspicious RF signals, or
+ *   high-confidence concentric dome/aperture signatures from [OfflineOpticalCameraClassifier].
  */
 class OnDeviceVisionFallback {
 
@@ -25,7 +29,8 @@ class OnDeviceVisionFallback {
         roomLocation: String,
         telemetryContext: VisionTelemetryContext,
         activeSignatures: List<DeviceSignatureEntity>,
-        nowUptimeMs: Long
+        nowUptimeMs: Long,
+        frameBitmap: Bitmap? = null
     ): AiVisionFrameResult {
         val enabledCatalog = activeSignatures.filter { it.isActiveInDetector }
         val magElevated = telemetryContext.magneticDeltaUt >= 18f || telemetryContext.currentMagneticUt >= 72f
@@ -157,6 +162,71 @@ class OnDeviceVisionFallback {
             devices.add(finalDevice)
         }
 
+        // 1b. Pure-Kotlin offline concentric dome / lens aperture optical classifier (daytime passive domes)
+        if (frameBitmap != null && !frameBitmap.isRecycled && devices.size < 4) {
+            val passiveCandidates = OfflineOpticalCameraClassifier.detectPassiveCameraDomes(frameBitmap)
+            val hasMultiModalCorroboration = magElevated || suspiciousRf.isNotEmpty()
+            for (candidate in passiveCandidates) {
+                if (devices.size >= 4) break
+                if (candidate.confidence < PASSIVE_DOME_MIN_CONFIDENCE) continue
+
+                val duplicatesExisting = devices.any { existing ->
+                    hypot(
+                        (existing.boxCenterX - candidate.normalizedX).toDouble(),
+                        (existing.boxCenterY - candidate.normalizedY).toDouble()
+                    ) < PASSIVE_DOME_DEDUP_DISTANCE
+                }
+                if (duplicatesExisting) continue
+
+                val boostedConfidence = (candidate.confidence +
+                    (if (magElevated) 5 else 0) +
+                    (if (suspiciousRf.isNotEmpty()) 5 else 0)).coerceIn(PASSIVE_DOME_MIN_CONFIDENCE, 94)
+
+                devices.add(
+                    AiRecognizedDevice(
+                        objectName = "Passive Dome / Lens Aperture (Offline)",
+                        concealmentHost = roomLocation,
+                        threatLevel = if (hasMultiModalCorroboration) "HIGH" else "MEDIUM",
+                        confidence = boostedConfidence,
+                        explanation = buildString {
+                            append("Offline concentric aperture analysis identified a neutral dark circular lens core framed by a symmetric housing ring")
+                            if (magElevated) {
+                                append(" + ${telemetryContext.currentMagneticUt.formatUs(0)} µT magnetic anomaly")
+                            }
+                            suspiciousRf.firstOrNull()?.let { rf ->
+                                append(" + ${rf.vendorHint} (${rf.rssiDbm} dBm)")
+                            }
+                            append(".")
+                        },
+                        mitigationStep = "Inspect the circular housing up close with a flashlight or strobe mode to verify a recessed glass camera lens.",
+                        boxCenterX = candidate.normalizedX.coerceIn(0.04f, 0.96f),
+                        boxCenterY = candidate.normalizedY.coerceIn(0.04f, 0.96f),
+                        boxXMin = candidate.boxXMin,
+                        boxYMin = candidate.boxYMin,
+                        boxXMax = candidate.boxXMax,
+                        boxYMax = candidate.boxYMax,
+                        isLiveTracked = false,
+                        electronicSignature = when {
+                            magElevated -> "${sensorSnap.signatureType.label} (${telemetryContext.currentMagneticUt.formatUs(0)} µT)"
+                            suspiciousRf.isNotEmpty() -> {
+                                val top = suspiciousRf.first()
+                                "RF ${top.protocol} (${top.rssiDbm} dBm • ${top.vendorHint})"
+                            }
+                            else -> "Offline Concentric Aperture Classifier"
+                        },
+                        shapeProfile = "Circular Dome / Concentric Lens Aperture",
+                        irSignalStatus = "Passive / No Visible IR",
+                        glintSignature = "Concentric Dark Optical Aperture",
+                        estimatedRangeMeters = 0f,
+                        deviceCategory = "SECURITY_CAMERA",
+                        cameraVisualCues = candidate.label,
+                        detectedAtUptimeMs = nowUptimeMs,
+                        hasDarkApertureCore = true
+                    )
+                )
+            }
+        }
+
         // 2. No optical hotspots: ONLY emit a room-level sensor lock when BOTH strong EM+AC or
         //    high-threat RF transmitter corroborates an active catalog signature (zero quiet-room noise).
         if (devices.isEmpty() && ((magElevated && hasAcHum && telemetryContext.magneticDeltaUt >= 28f) || suspiciousRf.isNotEmpty())) {
@@ -233,5 +303,10 @@ class OnDeviceVisionFallback {
             fromOfflineFallback = true,
             latencyMs = 0L
         )
+    }
+
+    companion object {
+        private const val PASSIVE_DOME_MIN_CONFIDENCE = 68
+        private const val PASSIVE_DOME_DEDUP_DISTANCE = 0.14
     }
 }

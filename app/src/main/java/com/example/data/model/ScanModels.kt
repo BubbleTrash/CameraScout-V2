@@ -104,7 +104,10 @@ data class ScanLog(
     val measuredMacOrBssid: String? = null,
     // Offline-first Room timestamps (epoch millis)
     val createdAtEpochMs: Long = 0L,
-    val updatedAtEpochMs: Long = 0L
+    val updatedAtEpochMs: Long = 0L,
+    // Local-only on-device annotated photo evidence path (excluded from Firestore writes)
+    @get:Exclude
+    val evidenceImagePath: String? = null
 ) {
     @get:Exclude
     val detectionTypeEnum: DetectionType
@@ -152,9 +155,11 @@ data class ScanLog(
             macOrBssid: String? = null,
             notes: String = "",
             createdAtEpochMs: Long = 0L,
-            updatedAtEpochMs: Long = createdAtEpochMs
+            updatedAtEpochMs: Long = createdAtEpochMs,
+            evidenceImagePath: String? = null
         ): ScanLog {
             val cleanMac = macOrBssid?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanEvidencePath = evidenceImagePath?.trim()?.takeIf { it.isNotEmpty() }
             return ScanLog(
                 id = id,
                 userId = userId,
@@ -176,7 +181,8 @@ data class ScanLog(
                 measuredSignalStrengthDbm = signalStrengthDbm,
                 measuredMacOrBssid = cleanMac,
                 createdAtEpochMs = createdAtEpochMs,
-                updatedAtEpochMs = updatedAtEpochMs
+                updatedAtEpochMs = updatedAtEpochMs,
+                evidenceImagePath = cleanEvidencePath
             )
         }
     }

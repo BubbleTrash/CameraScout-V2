@@ -6,13 +6,14 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.covert.CovertEffectivePolicy
 import com.example.core.covert.CovertModePolicy
 import com.example.data.ai.AiObjectRecognitionService
+import com.example.data.ai.VisionAiBackend
 import com.example.data.ai.VisionTelemetryContext
 import com.example.data.auth.ownerUserId
 import com.example.data.local.DeviceSignatureEntity
+import com.example.data.local.SignatureIdNormalizer
 import com.example.data.model.AiDetectorSettings
 import com.example.data.model.AiRecognizedDevice
 import com.example.data.model.DetectionType
-import com.example.data.model.ElectronicSignatureType
 import com.example.data.model.OpticalAnomalyPoint
 import com.example.data.model.ScanLog
 import com.example.data.model.ScannerFilterMode
@@ -34,7 +35,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ScannerUiState(
     val filterMode: ScannerFilterMode = ScannerFilterMode.OMNI_ELECTRONICS,
@@ -65,7 +68,8 @@ data class ScannerUiState(
     val covertPolicy: CovertEffectivePolicy = CovertModePolicy.evaluate(ThemeMode.TACTICAL_DARK, true),
     val magnetometerUt: Float = 0f,
     val hasMagnetometerSample: Boolean = false,
-    val rfSignalsCount: Int = 0
+    val rfSignalsCount: Int = 0,
+    val visionBackendLabel: String = "Offline Vision"
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -73,7 +77,9 @@ class ScannerViewModel(
     private val container: AppContainer
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(ScannerUiState())
+    private val _uiState = MutableStateFlow(
+        ScannerUiState(visionBackendLabel = resolveVisionBackendLabel())
+    )
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
     private val prefWriter = DebouncedPreferenceWriter(
@@ -174,6 +180,13 @@ class ScannerViewModel(
         viewModelScope.launch {
             container.wirelessScanner.wirelessSignals.collectLatest { signals ->
                 _uiState.update { it.copy(rfSignalsCount = signals.size) }
+            }
+        }
+
+        viewModelScope.launch {
+            container.apiKeyVault.apiKeyFlow.collectLatest {
+                val label = resolveVisionBackendLabel()
+                _uiState.update { it.copy(visionBackendLabel = label) }
             }
         }
     }
@@ -487,63 +500,136 @@ class ScannerViewModel(
         }
     }
 
-    fun saveCurrentFinding(target: AiRecognizedDevice? = null) {
+    /**
+     * Persists a finding from either an AI-detected [target] or a manual optical sweep snapshot,
+     * optionally saving an annotated private evidence photo on disk before writing the log.
+     *
+     * @param target Detected AI device to log, or `null` for a manual optical sweep snapshot.
+     * @param snapshotBitmap Optional captured camera frame to annotate and persist privately.
+     * @param recycleSnapshotAfterSave When `true`, recycles [snapshotBitmap] safely in `finally`
+     *   once evidence persistence completes; defaults to `false` so callers control bitmap lifecycle.
+     */
+    fun saveCurrentFinding(
+        target: AiRecognizedDevice? = null,
+        snapshotBitmap: Bitmap? = null,
+        recycleSnapshotAfterSave: Boolean = false
+    ) {
+        if (!viewModelScope.isActive) {
+            if (recycleSnapshotAfterSave && snapshotBitmap != null && !snapshotBitmap.isRecycled) {
+                snapshotBitmap.recycle()
+            }
+            return
+        }
+
         val state = _uiState.value
         val ownerId = container.authSessionRepository.sessionState.value.ownerUserId
         val mag = container.magnetometerSource.telemetry.value
         val measuredMagUt = mag.magnitudeUt.toDouble().takeIf { mag.hasReceivedSample && it > 0.0 }
+        val createdAtMs = container.clock.wallTimeMs()
+        val logId = SignatureIdNormalizer.canonicalId(rawId = null, prefix = "log")
 
-        val log = if (target != null) {
-            val detType = when {
-                target.irSignalStatus.contains("Locked", ignoreCase = true) -> DetectionType.OPTICAL_IR
-                target.glintSignature.contains("Locked", ignoreCase = true) -> DetectionType.LENS_GLINT
-                else -> DetectionType.AI_VISION
-            }
-            ScanLog.create(
-                userId = ownerId,
-                title = target.objectName,
-                detectionType = detType,
-                threatLevel = ThreatLevel.fromCode(target.threatLevel),
-                roomLocation = state.defaultRoomName,
-                sensorSummary = "${target.shapeProfile} • ${target.electronicSignature} • Conf ${target.confidence}%",
-                aiAnalysis = "${target.explanation} ${target.mitigationStep}".trim(),
-                confidenceScore = target.confidence,
-                peakMagnitudeUt = measuredMagUt,
-                signalStrengthDbm = null,
-                macOrBssid = null,
-                notes = "Captured via Unified Optical/AI Scanner (${state.filterMode.label})",
-                createdAtEpochMs = container.clock.wallTimeMs()
-            )
+        val topSpot = if (target == null) state.opticalHotspots.firstOrNull() else null
+        val manualTitle = if (topSpot != null) {
+            "${topSpot.label} — ${state.defaultRoomName}"
         } else {
-            val topSpot = state.opticalHotspots.firstOrNull()
-            val detType = when {
-                topSpot?.signatureKind == "IR_SIGNAL" || state.filterMode == ScannerFilterMode.IR_THERMAL -> DetectionType.OPTICAL_IR
-                topSpot?.signatureKind == "CAMERA_GLINT" || state.filterMode == ScannerFilterMode.LENS_REFLECTION -> DetectionType.LENS_GLINT
-                else -> DetectionType.MANUAL_INSPECTION
-            }
-            val title = when {
-                topSpot != null -> "${topSpot.label} — ${state.defaultRoomName}"
-                else -> "Optical Sweep (${state.filterMode.label}) — ${state.defaultRoomName}"
-            }
-            val threat = if (topSpot != null) ThreatLevel.HIGH else ThreatLevel.LOW
-            ScanLog.create(
-                userId = ownerId,
-                title = title,
-                detectionType = detType,
-                threatLevel = threat,
-                roomLocation = state.defaultRoomName,
-                sensorSummary = "Filter: ${state.filterMode.label} • Hotspots: ${state.opticalHotspots.size} • Zoom: ${state.cameraZoomRatio.formatUs(1)}x",
-                aiAnalysis = state.aiSceneSummary,
-                confidenceScore = if (topSpot != null) (topSpot.intensity * 100).toInt().coerceIn(60, 99) else 75,
-                peakMagnitudeUt = measuredMagUt,
-                signalStrengthDbm = null,
-                macOrBssid = null,
-                notes = "Logged from Unified Scanner",
-                createdAtEpochMs = container.clock.wallTimeMs()
-            )
+            "Optical Sweep (${state.filterMode.label}) — ${state.defaultRoomName}"
         }
+        val manualThreat = if (topSpot != null) ThreatLevel.HIGH else ThreatLevel.LOW
+        val manualConfidence = if (topSpot != null) (topSpot.intensity * 100).toInt().coerceIn(60, 99) else 75
 
         viewModelScope.launch {
+            val savedPath: String? = try {
+                if (snapshotBitmap != null && !snapshotBitmap.isRecycled) {
+                    withContext(container.dispatchers.io) {
+                        if (snapshotBitmap.isRecycled) {
+                            null
+                        } else if (target != null) {
+                            val targetThreat = ThreatLevel.fromCode(target.threatLevel)
+                            container.evidencePhotoStore.saveAnnotatedSnapshot(
+                                logId = logId,
+                                sourceBitmap = snapshotBitmap,
+                                boxXMin = target.boxXMin,
+                                boxYMin = target.boxYMin,
+                                boxXMax = target.boxXMax,
+                                boxYMax = target.boxYMax,
+                                labelText = "${target.objectName} • ${target.threatLevel} • ${target.confidence}%",
+                                boxColorInt = evidenceBoxColorForThreat(targetThreat)
+                            )
+                        } else {
+                            val spotHalf = 0.08f
+                            container.evidencePhotoStore.saveAnnotatedSnapshot(
+                                logId = logId,
+                                sourceBitmap = snapshotBitmap,
+                                boxXMin = topSpot?.let { (it.normalizedX - spotHalf).coerceIn(0f, 0.98f) },
+                                boxYMin = topSpot?.let { (it.normalizedY - spotHalf).coerceIn(0f, 0.98f) },
+                                boxXMax = topSpot?.let { (it.normalizedX + spotHalf).coerceIn(0.02f, 1f) },
+                                boxYMax = topSpot?.let { (it.normalizedY + spotHalf).coerceIn(0.02f, 1f) },
+                                labelText = if (topSpot != null) {
+                                    "${topSpot.label} • ${manualThreat.name} • $manualConfidence%"
+                                } else {
+                                    "$manualTitle • ${state.filterMode.label}"
+                                },
+                                boxColorInt = evidenceBoxColorForThreat(manualThreat)
+                            )
+                        }
+                    }
+                } else {
+                    null
+                }
+            } finally {
+                if (recycleSnapshotAfterSave && snapshotBitmap != null && !snapshotBitmap.isRecycled) {
+                    snapshotBitmap.recycle()
+                }
+            }
+
+            val log = if (target != null) {
+                val detType = when {
+                    target.irSignalStatus.contains("Locked", ignoreCase = true) -> DetectionType.OPTICAL_IR
+                    target.glintSignature.contains("Locked", ignoreCase = true) -> DetectionType.LENS_GLINT
+                    else -> DetectionType.AI_VISION
+                }
+                ScanLog.create(
+                    id = logId,
+                    userId = ownerId,
+                    title = target.objectName,
+                    detectionType = detType,
+                    threatLevel = ThreatLevel.fromCode(target.threatLevel),
+                    roomLocation = state.defaultRoomName,
+                    sensorSummary = "${target.shapeProfile} • ${target.electronicSignature} • Conf ${target.confidence}%",
+                    aiAnalysis = "${target.explanation} ${target.mitigationStep}".trim(),
+                    confidenceScore = target.confidence,
+                    peakMagnitudeUt = measuredMagUt,
+                    signalStrengthDbm = null,
+                    macOrBssid = null,
+                    notes = "Captured via Unified Optical/AI Scanner (${state.filterMode.label})",
+                    createdAtEpochMs = createdAtMs,
+                    evidenceImagePath = savedPath
+                )
+            } else {
+                val detType = when {
+                    topSpot?.signatureKind == "IR_SIGNAL" || state.filterMode == ScannerFilterMode.IR_THERMAL -> DetectionType.OPTICAL_IR
+                    topSpot?.signatureKind == "CAMERA_GLINT" || state.filterMode == ScannerFilterMode.LENS_REFLECTION -> DetectionType.LENS_GLINT
+                    else -> DetectionType.MANUAL_INSPECTION
+                }
+                ScanLog.create(
+                    id = logId,
+                    userId = ownerId,
+                    title = manualTitle,
+                    detectionType = detType,
+                    threatLevel = manualThreat,
+                    roomLocation = state.defaultRoomName,
+                    sensorSummary = "Filter: ${state.filterMode.label} • Hotspots: ${state.opticalHotspots.size} • Zoom: ${state.cameraZoomRatio.formatUs(1)}x",
+                    aiAnalysis = state.aiSceneSummary,
+                    confidenceScore = manualConfidence,
+                    peakMagnitudeUt = measuredMagUt,
+                    signalStrengthDbm = null,
+                    macOrBssid = null,
+                    notes = "Logged from Unified Scanner",
+                    createdAtEpochMs = createdAtMs,
+                    evidenceImagePath = savedPath
+                )
+            }
+
             val res = container.scanLogStore.createLog(ownerId, log)
             res.fold(
                 onSuccess = {
@@ -551,10 +637,49 @@ class ScannerViewModel(
                     container.postStatusMessage("Saved \"${log.title}\" to Audit Reports.")
                 },
                 onFailure = { err ->
+                    if (savedPath != null) {
+                        withContext(container.dispatchers.io) {
+                            container.evidencePhotoStore.deleteEvidence(savedPath)
+                        }
+                    }
                     container.postStatusMessage("Unable to save finding: ${err.localizedMessage ?: "Storage error"}")
                 }
             )
         }
+    }
+
+    /**
+     * Logs a manual optical/IR/glint sweep snapshot without a specific AI target selection.
+     *
+     * @param snapshotBitmap Optional captured camera frame to annotate and persist privately.
+     * @param recycleSnapshotAfterSave When `true`, recycles [snapshotBitmap] safely in `finally`
+     *   once evidence persistence completes; defaults to `false` so callers control bitmap lifecycle.
+     */
+    fun saveManualSnapshotFinding(
+        snapshotBitmap: Bitmap? = null,
+        recycleSnapshotAfterSave: Boolean = false
+    ) {
+        saveCurrentFinding(
+            target = null,
+            snapshotBitmap = snapshotBitmap,
+            recycleSnapshotAfterSave = recycleSnapshotAfterSave
+        )
+    }
+
+    private fun resolveVisionBackendLabel(): String {
+        val svc = container.visionAiPort as? AiObjectRecognitionService
+        return when (svc?.activeBackend) {
+            VisionAiBackend.FIREBASE_CLOUD -> "Firebase AI"
+            VisionAiBackend.DIRECT_API_KEY -> "Gemini BYOK"
+            else -> if (container.visionAiPort.isCloudConfigured) "Cloud AI" else "Offline Vision"
+        }
+    }
+
+    private fun evidenceBoxColorForThreat(threatLevel: ThreatLevel): Int = when (threatLevel) {
+        ThreatLevel.CRITICAL -> 0xFFFF2E54.toInt()
+        ThreatLevel.HIGH -> 0xFFFF7A1A.toInt()
+        ThreatLevel.MEDIUM -> 0xFFFFB800.toInt()
+        ThreatLevel.LOW -> 0xFF00E5FF.toInt()
     }
 
     private fun recomputeFusedObjects() {

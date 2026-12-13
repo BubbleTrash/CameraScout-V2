@@ -61,9 +61,11 @@ object UiTestTags {
     const val SCANNER_AI_BOX_OPACITY_SLIDER = "scanner_ai_box_opacity_slider"
     const val SCANNER_AI_DB_MATCH_SWITCH = "scanner_ai_db_match_switch"
     const val SCANNER_AI_RESET_DEFAULTS_BTN = "scanner_ai_reset_defaults_btn"
+    const val SCANNER_GLINT_STROBE_HINT = "scanner_glint_strobe_hint"
+    const val SCANNER_VISION_BACKEND_PILL = "scanner_vision_backend_pill"
 
     // -------------------------------------------------------------------------
-    // Sensors (sensors_*, mag_*, sonar_*, rf_*)
+    // Sensors (sensors_*, mag_*, sonar_*, rf_*, lan_*, sweep_*)
     // -------------------------------------------------------------------------
     const val SENSORS_TAB_MAGNETIC = "sensors_tab_magnetic"
     const val SENSORS_TAB_PROXIMITY = "sensors_tab_proximity"
@@ -73,6 +75,7 @@ object UiTestTags {
     const val MAG_DELTA_VALUE = "mag_delta_value"
     const val MAG_SIGNATURE_BANNER = "mag_signature_banner"
     const val MAG_WAVEFORM_CANVAS = "mag_waveform_canvas"
+    const val MAG_TREND_BADGE = "mag_trend_badge"
     const val MAG_ZERO_BTN = "mag_zero_btn"
     const val MAG_RESET_PEAK_BTN = "mag_reset_peak_btn"
     const val MAG_LOG_BTN = "mag_log_btn"
@@ -104,6 +107,11 @@ object UiTestTags {
     const val RF_INTEL_INPUT = "rf_intel_input"
     const val RF_INTEL_SEARCH_BTN = "rf_intel_search_btn"
     const val RF_INTEL_RESULT_CARD = "rf_intel_result_card"
+
+    const val LAN_SWEEP_CARD = "lan_sweep_card"
+    const val LAN_SWEEP_BTN = "lan_sweep_btn"
+    const val SWEEP_GUIDE_CARD = "sweep_guide_card"
+    const val SWEEP_GUIDE_RESET_BTN = "sweep_guide_reset_btn"
 
     // -------------------------------------------------------------------------
     // Reports & PDF (reports_*, pdf_*)
@@ -164,6 +172,10 @@ object UiTestTags {
     const val SETTINGS_ROOM_INPUT = "settings_room_input"
     const val SETTINGS_COVERT_DIM_SLIDER = "settings_covert_dim_slider"
     const val SETTINGS_COVERT_VEIL_BTN = "settings_covert_veil_btn"
+    const val SETTINGS_GEMINI_KEY_CARD = "settings_gemini_key_card"
+    const val SETTINGS_GEMINI_KEY_INPUT = "settings_gemini_key_input"
+    const val SETTINGS_GEMINI_KEY_SAVE_BTN = "settings_gemini_key_save_btn"
+    const val SETTINGS_GEMINI_KEY_CLEAR_BTN = "settings_gemini_key_clear_btn"
     const val SETTINGS_ACCOUNT_CARD = "settings_account_card"
     const val SETTINGS_SIGN_IN_BTN = "settings_sign_in_btn"
     const val SETTINGS_SIGN_OUT_BTN = "settings_sign_out_btn"
@@ -274,6 +286,8 @@ object UiTestTags {
         SCANNER_AI_BOX_OPACITY_SLIDER,
         SCANNER_AI_DB_MATCH_SWITCH,
         SCANNER_AI_RESET_DEFAULTS_BTN,
+        SCANNER_GLINT_STROBE_HINT,
+        SCANNER_VISION_BACKEND_PILL,
         // Sensors
         SENSORS_TAB_MAGNETIC,
         SENSORS_TAB_PROXIMITY,
@@ -282,6 +296,7 @@ object UiTestTags {
         MAG_DELTA_VALUE,
         MAG_SIGNATURE_BANNER,
         MAG_WAVEFORM_CANVAS,
+        MAG_TREND_BADGE,
         MAG_ZERO_BTN,
         MAG_RESET_PEAK_BTN,
         MAG_LOG_BTN,
@@ -311,6 +326,10 @@ object UiTestTags {
         RF_INTEL_INPUT,
         RF_INTEL_SEARCH_BTN,
         RF_INTEL_RESULT_CARD,
+        LAN_SWEEP_CARD,
+        LAN_SWEEP_BTN,
+        SWEEP_GUIDE_CARD,
+        SWEEP_GUIDE_RESET_BTN,
         // Reports & PDF
         REPORTS_PRIVACY_SCORE,
         REPORTS_EXPORT_PDF_BTN,
@@ -361,6 +380,10 @@ object UiTestTags {
         SETTINGS_ROOM_INPUT,
         SETTINGS_COVERT_DIM_SLIDER,
         SETTINGS_COVERT_VEIL_BTN,
+        SETTINGS_GEMINI_KEY_CARD,
+        SETTINGS_GEMINI_KEY_INPUT,
+        SETTINGS_GEMINI_KEY_SAVE_BTN,
+        SETTINGS_GEMINI_KEY_CLEAR_BTN,
         SETTINGS_ACCOUNT_CARD,
         SETTINGS_SIGN_IN_BTN,
         SETTINGS_SIGN_OUT_BTN,

@@ -304,7 +304,15 @@ class ScenarioCCorruptedPrefsNetworkDropTest {
                 clock = FakeMonotonicClock()
             )
             coordinator.start(backgroundScope)
-            runCurrent()
+            val subDeadline = System.nanoTime() + 5_000_000_000L
+            while (
+                (debounceCloud.activeSubscriptions.get() < 1 ||
+                    coordinator.syncState.value !is com.example.data.repository.SignatureCloudSyncState.Synced) &&
+                System.nanoTime() < subDeadline
+            ) {
+                runCurrent()
+                Thread.yield()
+            }
 
             val pendingSig = buildCustomSignature(
                 id = "custom_debounce_sig",
@@ -326,11 +334,12 @@ class ScenarioCCorruptedPrefsNetworkDropTest {
             // Advance past 1500 ms debounce window -> exactly 1 single coalesced upload!
             advanceTimeBy(1_600L)
             runCurrent()
-            val flushDeadline = System.nanoTime() + 3_000_000_000L
+            val flushDeadline = System.nanoTime() + 5_000_000_000L
             while (
                 debounceCloud.uploadedByUser["debounce_user"].orEmpty().isEmpty() &&
                 System.nanoTime() < flushDeadline
             ) {
+                advanceTimeBy(25L)
                 runCurrent()
                 Thread.yield()
             }

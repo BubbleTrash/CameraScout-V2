@@ -3,8 +3,11 @@ package com.example.ui.settings
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AiObjectRecognitionService
+import com.example.data.ai.VisionAiBackend
 import com.example.data.auth.AuthSignInCancelledException
 import com.example.data.auth.SessionState
+import com.example.data.preferences.ApiKeyVault
 import com.example.data.preferences.DebouncedPreferenceWriter
 import com.example.data.preferences.PreferencesRepository
 import com.example.data.preferences.ThemeMode
@@ -24,7 +27,13 @@ data class SettingsUiState(
     val sessionState: SessionState = SessionState.LocalGuest,
     val isCloudAvailable: Boolean = false,
     val isAuthBusy: Boolean = false,
-    val showSignOutConfirm: Boolean = false
+    val showSignOutConfirm: Boolean = false,
+    val geminiKeyDraft: String = "",
+    val maskedGeminiKey: String = ApiKeyVault.NOT_CONFIGURED_LABEL,
+    val hasUserGeminiKey: Boolean = false,
+    val activeVisionBackendLabel: String = VisionAiBackend.OFFLINE_ON_DEVICE.label,
+    val geminiKeyFeedback: String? = null,
+    val geminiKeyIsError: Boolean = false
 )
 
 class SettingsViewModel(
@@ -32,7 +41,12 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
-        SettingsUiState(isCloudAvailable = container.authSessionRepository.isCloudAvailable)
+        SettingsUiState(
+            isCloudAvailable = container.authSessionRepository.isCloudAvailable,
+            maskedGeminiKey = container.apiKeyVault.maskedPreview(container.buildConfigGeminiKey),
+            hasUserGeminiKey = container.apiKeyVault.hasUserApiKey(),
+            activeVisionBackendLabel = resolveActiveVisionBackendLabel()
+        )
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
 
@@ -65,6 +79,29 @@ class SettingsViewModel(
                     )
                 }
             }
+        }
+
+        viewModelScope.launch {
+            container.apiKeyVault.apiKeyFlow.collectLatest {
+                _uiState.update { state ->
+                    state.copy(
+                        maskedGeminiKey = container.apiKeyVault.maskedPreview(container.buildConfigGeminiKey),
+                        hasUserGeminiKey = container.apiKeyVault.hasUserApiKey(),
+                        activeVisionBackendLabel = resolveActiveVisionBackendLabel()
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveActiveVisionBackendLabel(): String {
+        val serviceLabel = (container.visionAiPort as? AiObjectRecognitionService)?.activeBackend?.label
+        if (serviceLabel != null) return serviceLabel
+        return when {
+            container.visionAiPort.isCloudConfigured -> VisionAiBackend.FIREBASE_CLOUD.label
+            container.apiKeyVault.getEffectiveApiKey(container.buildConfigGeminiKey).isNotBlank() ->
+                VisionAiBackend.DIRECT_API_KEY.label
+            else -> VisionAiBackend.OFFLINE_ON_DEVICE.label
         }
     }
 
@@ -125,6 +162,69 @@ class SettingsViewModel(
         prefWriter.submit("room_name") {
             container.preferencesRepository.setDefaultRoomName(bounded)
         }
+    }
+
+    fun onGeminiKeyDraftChanged(draft: String) {
+        _uiState.update {
+            it.copy(
+                geminiKeyDraft = draft,
+                geminiKeyFeedback = null,
+                geminiKeyIsError = false
+            )
+        }
+    }
+
+    fun saveGeminiApiKey() {
+        val draft = _uiState.value.geminiKeyDraft
+        val saved = container.apiKeyVault.saveUserApiKey(draft)
+        if (saved) {
+            (container.visionAiPort as? AiObjectRecognitionService)?.resetBackoff()
+            _uiState.update {
+                it.copy(
+                    geminiKeyDraft = "",
+                    maskedGeminiKey = container.apiKeyVault.maskedPreview(container.buildConfigGeminiKey),
+                    hasUserGeminiKey = container.apiKeyVault.hasUserApiKey(),
+                    activeVisionBackendLabel = resolveActiveVisionBackendLabel(),
+                    geminiKeyFeedback = "Gemini API key saved securely in Android Keystore.",
+                    geminiKeyIsError = false
+                )
+            }
+            container.postStatusMessage("Gemini API key saved securely in Android Keystore.")
+        } else {
+            val trimmed = draft.trim()
+            val reason = when {
+                trimmed.isEmpty() -> "Enter a Gemini API key before saving."
+                trimmed.length < ApiKeyVault.MIN_KEY_LENGTH ->
+                    "Gemini API key is too short (minimum ${ApiKeyVault.MIN_KEY_LENGTH} characters, no spaces)."
+                trimmed.length > ApiKeyVault.MAX_KEY_LENGTH ->
+                    "Gemini API key exceeds maximum length (${ApiKeyVault.MAX_KEY_LENGTH} characters)."
+                trimmed.any { ch -> ch.isWhitespace() || ch.isISOControl() } ->
+                    "Gemini API key must not contain whitespace or control characters."
+                else -> "Invalid Gemini API key format."
+            }
+            _uiState.update {
+                it.copy(
+                    geminiKeyFeedback = reason,
+                    geminiKeyIsError = true
+                )
+            }
+        }
+    }
+
+    fun clearGeminiApiKey() {
+        container.apiKeyVault.clearUserApiKey()
+        (container.visionAiPort as? AiObjectRecognitionService)?.resetBackoff()
+        _uiState.update {
+            it.copy(
+                geminiKeyDraft = "",
+                maskedGeminiKey = container.apiKeyVault.maskedPreview(container.buildConfigGeminiKey),
+                hasUserGeminiKey = container.apiKeyVault.hasUserApiKey(),
+                activeVisionBackendLabel = resolveActiveVisionBackendLabel(),
+                geminiKeyFeedback = "Stored Gemini API key removed.",
+                geminiKeyIsError = false
+            )
+        }
+        container.postStatusMessage("Stored Gemini API key removed.")
     }
 
     fun engageCovertBlackoutVeil() {

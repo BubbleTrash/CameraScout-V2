@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -72,7 +73,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -84,7 +84,6 @@ import com.example.data.model.AiBoundingBoxStyle
 import com.example.data.model.AiDetectionTargetFilter
 import com.example.data.model.AiLabelDensity
 import com.example.data.model.AiModelPrecisionMode
-import com.example.data.model.AiRecognizedDevice
 import com.example.data.model.AiScanCadenceMode
 import com.example.data.model.ScannerFilterMode
 import com.example.ui.UiTestTags
@@ -405,174 +404,267 @@ fun UnifiedScannerScreen(
         }
 
         // =====================================================================
-        // Bottom Compact Control Dock (Filter Chips + Zoom Presets + Actions)
+        // Bottom Floating Glint Hint + Compact Control Dock
         // =====================================================================
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(semantic.hudScrim)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Scene summary line
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+            if (state.filterMode == ScannerFilterMode.LENS_REFLECTION &&
+                !state.strobeActive &&
+                !state.flashlightTorchEnabled &&
+                !state.useFrontCamera
             ) {
-                Text(
-                    text = state.aiSceneSummary,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = semantic.hudForeground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (state.isAnalyzingFrame) {
-                    CircularProgressIndicator(
-                        strokeWidth = 2.dp,
-                        color = semantic.modalityGlint,
+                val hintAccent = if (semantic.isDaylight) semantic.hudForeground else semantic.modalityGlint
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        onClick = viewModel::requestToggleStrobe,
+                        shape = RoundedCornerShape(24.dp),
+                        color = semantic.hudScrim,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (semantic.isDaylight) {
+                                semantic.hudForeground.copy(alpha = 0.75f)
+                            } else {
+                                semantic.modalityGlint
+                            }
+                        ),
                         modifier = Modifier
-                            .padding(start = 8.dp)
-                            .size(18.dp)
-                            .testTag(UiTestTags.SCANNER_CAPTURE_LOADING)
-                    )
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { role = Role.Button }
+                            .testTag(UiTestTags.SCANNER_GLINT_STROBE_HINT)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Flare,
+                                contentDescription = null,
+                                tint = hintAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Glint needs light • Tap to Arm Strobe",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = semantic.hudForeground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 
-            // Filter modes + hardware zoom presets
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .background(semantic.hudScrim)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                DISPLAYED_FILTER_MODES.forEach { mode ->
-                    val selected = state.filterMode == mode
-                    FilterChip(
-                        selected = selected,
-                        onClick = { viewModel.selectFilterMode(mode) },
-                        label = {
-                            Text(
-                                text = when (mode) {
-                                    ScannerFilterMode.OMNI_ELECTRONICS -> "Omni"
-                                    ScannerFilterMode.IR_THERMAL -> "IR"
-                                    ScannerFilterMode.LENS_REFLECTION -> "Glint"
-                                    ScannerFilterMode.NIGHT_COVERT -> "Covert"
-                                    ScannerFilterMode.NATURAL -> "RGB"
-                                    ScannerFilterMode.AI_OBJECT_DETECTOR -> "AI"
-                                },
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        },
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag(UiTestTags.scannerMode(mode.name))
-                    )
-                }
-
-                val zoomPresets = remember(state.maxSupportedZoomRatio) {
-                    DetectionWindowRetentionEngine.buildHardwareZoomPresets(state.maxSupportedZoomRatio)
-                }
-                zoomPresets.forEach { (ratio, label) ->
-                    val selected = kotlin.math.abs(state.cameraZoomRatio - ratio) < 0.15f
-                    FilterChip(
-                        selected = selected,
-                        onClick = { viewModel.setCameraZoomRatio(ratio) },
-                        label = {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        },
-                        modifier = Modifier
-                            .defaultMinSize(minHeight = 48.dp)
-                            .testTag(UiTestTags.scannerZoom(label))
-                    )
-                }
-            }
-
-            // Primary Action Row (Identify, Save, Clear, Tuning — all >= 48dp, zero clipping at 360dp)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val bmp = if (hasCameraPermission) {
-                                captureBuffer.captureNextFrame(
-                                    viewportAspectRatio = viewportAspectRatio,
-                                    useFrontCamera = state.useFrontCamera,
-                                    timeoutMs = 800L
-                                )
-                            } else {
-                                null
-                            }
-                            try {
-                                viewModel.analyzeFrameNow(bitmap = bmp, isContinuousBackground = false)
-                            } finally {
-                                if (bmp != null && !bmp.isRecycled) bmp.recycle()
-                            }
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1.3f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .semantics { role = Role.Button }
-                        .testTag(UiTestTags.SCANNER_IDENTIFY_BTN)
+                // Scene summary line + live Vision AI backend pill
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.size(4.dp))
-                    Text("Scan", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
-                }
-
-                OutlinedButton(
-                    onClick = { viewModel.saveCurrentFinding(null) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                        .semantics { role = Role.Button }
-                        .testTag(UiTestTags.SCANNER_SAVE_BTN)
-                ) {
-                    Icon(
-                        Icons.Default.BookmarkAdd,
-                        contentDescription = "Save finding",
-                        tint = semantic.hudForeground,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.size(4.dp))
                     Text(
-                        "Log",
-                        style = MaterialTheme.typography.labelLarge,
+                        text = state.aiSceneSummary,
+                        style = MaterialTheme.typography.bodySmall,
                         color = semantic.hudForeground,
                         maxLines = 1,
-                        softWrap = false
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
+                    val isCloudBackend = state.visionBackendLabel != "Offline Vision"
+                    val backendPillBorder = when {
+                        !isCloudBackend -> semantic.hudBorder
+                        semantic.isDaylight -> semantic.hudForeground.copy(alpha = 0.7f)
+                        else -> semantic.modalityAi
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = semantic.hudScrim,
+                        border = BorderStroke(1.dp, backendPillBorder),
+                        modifier = Modifier.testTag(UiTestTags.SCANNER_VISION_BACKEND_PILL)
+                    ) {
+                        Text(
+                            text = state.visionBackendLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = semantic.hudForeground,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    if (state.isAnalyzingFrame) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = semantic.modalityGlint,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .testTag(UiTestTags.SCANNER_CAPTURE_LOADING)
+                        )
+                    }
                 }
 
-                HudIconButton(
-                    icon = Icons.Default.ClearAll,
-                    contentDesc = "Clear active scanner overlays",
-                    active = false,
-                    tag = UiTestTags.SCANNER_CLEAR_BTN,
-                    onClick = viewModel::clearActiveDetections
-                )
+                // Filter modes + hardware zoom presets
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DISPLAYED_FILTER_MODES.forEach { mode ->
+                        val selected = state.filterMode == mode
+                        FilterChip(
+                            selected = selected,
+                            onClick = { viewModel.selectFilterMode(mode) },
+                            label = {
+                                Text(
+                                    text = when (mode) {
+                                        ScannerFilterMode.OMNI_ELECTRONICS -> "Omni"
+                                        ScannerFilterMode.IR_THERMAL -> "IR"
+                                        ScannerFilterMode.LENS_REFLECTION -> "Glint"
+                                        ScannerFilterMode.NIGHT_COVERT -> "Covert"
+                                        ScannerFilterMode.NATURAL -> "RGB"
+                                        ScannerFilterMode.AI_OBJECT_DETECTOR -> "AI"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag(UiTestTags.scannerMode(mode.name))
+                        )
+                    }
 
-                HudIconButton(
-                    icon = Icons.Default.Tune,
-                    contentDesc = "Open optical and AI tuning sheet",
-                    active = state.showTuningSheet,
-                    tag = UiTestTags.SCANNER_TUNING_BTN,
-                    onClick = viewModel::openTuningSheet
-                )
+                    val zoomPresets = remember(state.maxSupportedZoomRatio) {
+                        DetectionWindowRetentionEngine.buildHardwareZoomPresets(state.maxSupportedZoomRatio)
+                    }
+                    zoomPresets.forEach { (ratio, label) ->
+                        val selected = kotlin.math.abs(state.cameraZoomRatio - ratio) < 0.15f
+                        FilterChip(
+                            selected = selected,
+                            onClick = { viewModel.setCameraZoomRatio(ratio) },
+                            label = {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            },
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag(UiTestTags.scannerZoom(label))
+                        )
+                    }
+                }
+
+                // Primary Action Row (Identify, Save, Clear, Tuning — all >= 48dp, zero clipping at 360dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                val bmp = if (hasCameraPermission) {
+                                    captureBuffer.captureNextFrame(
+                                        viewportAspectRatio = viewportAspectRatio,
+                                        useFrontCamera = state.useFrontCamera,
+                                        timeoutMs = 800L
+                                    )
+                                } else {
+                                    null
+                                }
+                                try {
+                                    viewModel.analyzeFrameNow(bitmap = bmp, isContinuousBackground = false)
+                                } finally {
+                                    if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { role = Role.Button }
+                            .testTag(UiTestTags.SCANNER_IDENTIFY_BTN)
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.size(4.dp))
+                        Text("Scan", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                val bmp = if (hasCameraPermission && state.cameraBindError == null) {
+                                    captureBuffer.captureNextFrame(
+                                        viewportAspectRatio = viewportAspectRatio,
+                                        useFrontCamera = state.useFrontCamera,
+                                        timeoutMs = 600L
+                                    )
+                                } else {
+                                    null
+                                }
+                                viewModel.saveManualSnapshotFinding(
+                                    snapshotBitmap = bmp,
+                                    recycleSnapshotAfterSave = true
+                                )
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { role = Role.Button }
+                            .testTag(UiTestTags.SCANNER_SAVE_BTN)
+                    ) {
+                        Icon(
+                            Icons.Default.BookmarkAdd,
+                            contentDescription = "Save finding",
+                            tint = semantic.hudForeground,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.size(4.dp))
+                        Text(
+                            "Log",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = semantic.hudForeground,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+
+                    HudIconButton(
+                        icon = Icons.Default.ClearAll,
+                        contentDesc = "Clear active scanner overlays",
+                        active = false,
+                        tag = UiTestTags.SCANNER_CLEAR_BTN,
+                        onClick = viewModel::clearActiveDetections
+                    )
+
+                    HudIconButton(
+                        icon = Icons.Default.Tune,
+                        contentDesc = "Open optical and AI tuning sheet",
+                        active = state.showTuningSheet,
+                        tag = UiTestTags.SCANNER_TUNING_BTN,
+                        onClick = viewModel::openTuningSheet
+                    )
+                }
             }
         }
     }
@@ -663,7 +755,24 @@ fun UnifiedScannerScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Button(
-                    onClick = { viewModel.saveCurrentFinding(target) },
+                    onClick = {
+                        scope.launch {
+                            val bmp = if (hasCameraPermission && state.cameraBindError == null) {
+                                captureBuffer.captureNextFrame(
+                                    viewportAspectRatio = viewportAspectRatio,
+                                    useFrontCamera = state.useFrontCamera,
+                                    timeoutMs = 600L
+                                )
+                            } else {
+                                null
+                            }
+                            viewModel.saveCurrentFinding(
+                                target,
+                                snapshotBitmap = bmp,
+                                recycleSnapshotAfterSave = true
+                            )
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .defaultMinSize(minHeight = 48.dp)

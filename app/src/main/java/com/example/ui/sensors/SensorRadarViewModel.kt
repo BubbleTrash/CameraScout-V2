@@ -7,19 +7,24 @@ import com.example.core.covert.CovertModePolicy
 import com.example.data.ai.ThreatIntelResult
 import com.example.data.auth.ownerUserId
 import com.example.data.model.DetectionType
+import com.example.data.model.GuidedSweepState
 import com.example.data.model.MagneticAnomalyEvent
 import com.example.data.model.ProximityAnomalyEvent
 import com.example.data.model.ProximityDetectionState
 import com.example.data.model.ScanLog
+import com.example.data.model.SweepEnvironmentPreset
 import com.example.data.model.ThreatLevel
 import com.example.data.model.UltrasonicSonarMode
 import com.example.data.model.WirelessSignalItem
 import com.example.data.preferences.DebouncedPreferenceWriter
 import com.example.data.preferences.PreferencesRepository
 import com.example.data.preferences.ThemeMode
+import com.example.data.sensors.LanCameraFinding
 import com.example.data.sensors.MagnetometerTelemetry
 import com.example.data.sensors.WirelessScannerPort
 import com.example.di.AppContainer
+import com.example.util.ProximityTrendSnapshot
+import com.example.util.ProximityTrendTracker
 import com.example.util.formatUs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,6 +44,7 @@ data class SensorRadarUiState(
     val defaultRoomName: String = PreferencesRepository.DEFAULT_ROOM_NAME,
     val magneticAlertThresholdUt: Float = 85.0f,
     val magTelemetry: MagnetometerTelemetry = MagnetometerTelemetry(),
+    val magTrendSnapshot: ProximityTrendSnapshot = ProximityTrendSnapshot(),
     val magAnomalyEvents: List<MagneticAnomalyEvent> = emptyList(),
     val proximityState: ProximityDetectionState = ProximityDetectionState(),
     val proximityAnomalyEvents: List<ProximityAnomalyEvent> = emptyList(),
@@ -48,6 +54,11 @@ data class SensorRadarUiState(
     val isScanningWireless: Boolean = false,
     val lastWirelessScanMs: Long? = null,
     val wifiThrottled: Boolean = false,
+    val lanFindings: List<LanCameraFinding> = emptyList(),
+    val isScanningLan: Boolean = false,
+    val lanScanProgress: Float = 0f,
+    val lanStatusMessage: String = "Tap to scan local Wi-Fi subnet for RTSP / ONVIF IP cameras.",
+    val guidedSweepState: GuidedSweepState = GuidedSweepState(),
     val intelQuery: String = "",
     val isSearchingIntel: Boolean = false,
     val intelResult: ThreatIntelResult? = null,
@@ -61,6 +72,11 @@ class SensorRadarViewModel(
 
     private val _uiState = MutableStateFlow(SensorRadarUiState())
     val uiState: StateFlow<SensorRadarUiState> = _uiState.asStateFlow()
+
+    private val magTrendTracker = ProximityTrendTracker(
+        maxSamples = 30,
+        trendThreshold = 3.0f
+    )
 
     private val prefWriter = DebouncedPreferenceWriter(
         scope = viewModelScope,
@@ -88,7 +104,17 @@ class SensorRadarViewModel(
 
         viewModelScope.launch {
             container.magnetometerSource.telemetry.collectLatest { mag ->
-                _uiState.update { it.copy(magTelemetry = mag) }
+                val trendSnapshot = if (mag.hasReceivedSample) {
+                    magTrendTracker.recordSample(mag.scalarDeltaUt)
+                } else {
+                    magTrendTracker.currentSnapshot()
+                }
+                _uiState.update {
+                    it.copy(
+                        magTelemetry = mag,
+                        magTrendSnapshot = trendSnapshot
+                    )
+                }
             }
         }
 
@@ -145,6 +171,30 @@ class SensorRadarViewModel(
                 _uiState.update { it.copy(wifiThrottled = throttled) }
             }
         }
+
+        viewModelScope.launch {
+            container.lanCameraScanner.lanFindings.collectLatest { findings ->
+                _uiState.update { it.copy(lanFindings = findings) }
+            }
+        }
+
+        viewModelScope.launch {
+            container.lanCameraScanner.isScanning.collectLatest { scanning ->
+                _uiState.update { it.copy(isScanningLan = scanning) }
+            }
+        }
+
+        viewModelScope.launch {
+            container.lanCameraScanner.scanProgress.collectLatest { progress ->
+                _uiState.update { it.copy(lanScanProgress = progress) }
+            }
+        }
+
+        viewModelScope.launch {
+            container.lanCameraScanner.statusMessage.collectLatest { message ->
+                _uiState.update { it.copy(lanStatusMessage = message) }
+            }
+        }
     }
 
     fun selectTab(tab: SensorSubTab) {
@@ -158,6 +208,8 @@ class SensorRadarViewModel(
     // ---- Magnetometer Actions ----
     fun zeroMagnetometerBaseline() {
         container.magnetometerSource.zeroBaseline()
+        val resetSnapshot = magTrendTracker.reset()
+        _uiState.update { it.copy(magTrendSnapshot = resetSnapshot) }
         container.postStatusMessage("Magnetometer geomagnetic baseline zeroed.")
     }
 
@@ -167,6 +219,8 @@ class SensorRadarViewModel(
 
     fun clearMagnetometerHistory() {
         container.magnetometerSource.clearHistory()
+        val resetSnapshot = magTrendTracker.reset()
+        _uiState.update { it.copy(magTrendSnapshot = resetSnapshot) }
     }
 
     fun logMagneticAnomaly() {
@@ -312,6 +366,53 @@ class SensorRadarViewModel(
                 }
             )
         }
+    }
+
+    // ---- LAN IP Camera Discovery Actions (RTSP / ONVIF / mDNS) ----
+    fun startLanCameraSweep() {
+        container.lanCameraScanner.startSweep(viewModelScope)
+    }
+
+    fun stopLanCameraSweep() {
+        container.lanCameraScanner.stopSweep()
+    }
+
+    fun logLanCameraFinding(finding: LanCameraFinding) {
+        val state = _uiState.value
+        val ownerId = container.authSessionRepository.sessionState.value.ownerUserId
+        val log = ScanLog.create(
+            userId = ownerId,
+            title = "${finding.vendorHint} (${finding.ipAddress})",
+            detectionType = DetectionType.RF_WIRELESS,
+            threatLevel = ThreatLevel.fromCode(finding.threatLevel),
+            roomLocation = state.defaultRoomName,
+            sensorSummary = "${finding.protocolSummary} • Ports: ${finding.openPorts.joinToString(",")}",
+            aiAnalysis = finding.riskReason,
+            confidenceScore = finding.confidence,
+            peakMagnitudeUt = null,
+            signalStrengthDbm = null,
+            macOrBssid = finding.ipAddress,
+            notes = "Logged from Local Wi-Fi LAN Camera Sweep (RTSP / ONVIF)",
+            createdAtEpochMs = container.clock.wallTimeMs()
+        )
+        viewModelScope.launch {
+            container.scanLogStore.createLog(ownerId, log).onSuccess {
+                container.postStatusMessage("Logged ${finding.vendorHint} (${finding.ipAddress}) to Reports.")
+            }
+        }
+    }
+
+    // ---- Guided Room Sweep Checklist Actions ----
+    fun selectSweepPreset(preset: SweepEnvironmentPreset) {
+        _uiState.update { it.copy(guidedSweepState = it.guidedSweepState.selectPreset(preset)) }
+    }
+
+    fun toggleSweepCheckpoint(checkpointId: String) {
+        _uiState.update { it.copy(guidedSweepState = it.guidedSweepState.toggleCheckpoint(checkpointId)) }
+    }
+
+    fun resetGuidedSweep() {
+        _uiState.update { it.copy(guidedSweepState = it.guidedSweepState.resetCurrentPreset()) }
     }
 
     override fun onCleared() {

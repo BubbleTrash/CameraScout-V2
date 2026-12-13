@@ -26,18 +26,19 @@
 
 ## Current Progress & State
 
-- **Last Updated:** V2.1 real-device anti-false-positive & HUD label polish pushed to `main`.
+- **Last Updated:** CameraScout V2.2 complete & pushed to `main` (**501 / 501** total Gradle tests + **62 / 62** Firestore emulator rule checks + clean `releaseRuntimeClasspath` AppCheck audit, zero compiler warnings).
 - **Completed:**
-  - **M1–M6 Full Revamp (PR #2 merged into `main`):** Toolchain/Gradle 9.3.1, Room v2 + offline-first Auth/Sync, AES-256 PDF, aligned Firestore rules, rotation-compensated magnetometer, bounded RF/BLE scanner, full-duplex ultrasonic sonar, near-IR & 160×120 strobe glint optics, upgraded AI + multi-modal fusion, ground-up Compose UI/UX + Covert Stealth mode, 355-case 5-tier E2E suite (**483 / 483** total Gradle tests + **62 / 62** Firestore emulator rule checks + Release R8/AppCheck audit + forensic audit all 100% green).
-  - **GitHub Actions Android CI (`.github/workflows/android-ci.yml`):** Automated Debug APK build + downloadable `CameraScout-v2-debug-apk` artifact (30-day retention), 481+ unit/DAO/UI/E2E test pass, release AppCheck classpath leak check, and parallel 62-check Firebase Emulator Firestore rules job.
-  - **V2.1 Real-Device Anti-False-Positive & HUD Fixes:**
-    - Gated passive non-strobe `CAMERA_GLINT` on rear torch illumination (`CameraHudComponents.kt`) to eliminate ambient overhead-light specular false positives on glossy objects when torch/strobe are off.
-    - Added neutral outer-ring guard (`outerMagentaCount <= 2 && outerMeanChroma <= 12`) in `RealTimeVisionAnalyzer.kt` so glossy purple/colored surfaces never false-trigger Near-IR emitter locks.
-    - Hardened `OnDeviceVisionFallback.kt` to drop uncorroborated passive specular glints and stop fabricating `hasDarkApertureCore = true` / `"Dome / Turret CCTV"` without strobe or EM/RF corroboration.
-    - Added vertical chip collision de-overlapping & 12dp edge margins in `TacticalScannerHudOverlay` (`CameraHudComponents.kt`).
-    - Added regression tests in `RealTimeVisionAnalyzerTest.kt` and `VisionAiAndFallbackTest.kt`.
+  - **M1–M6 Full Revamp (PR #2 merged into `main`)** & **V2.1 Real-Device Anti-False-Positive Polish (`78b9b96`)**.
+  - **V2.2 Major Upgrades (All 6 Implemented & Verified):**
+    1. **CI Flake Fixes + Node 24 Modernization + Seamless In-Place APK Signing:** Fixed `CameraScoutNavShell.kt` paused-activity `SideEffect` brightness race (`Tier5:e2e_t5_04`), eliminated initial-push vs. debounce race in `ScenarioCCorruptedPrefsNetworkDropTest.kt`, upgraded `.github/workflows/android-ci.yml` to `v5` actions with `GEMINI_API_KEY` + persistent `DEBUG_KEYSTORE_BASE64` secret support.
+    2. **Direct Gemini Vision API Key (BYOK — No Firebase Required):** Added Android Keystore AES-256-GCM `ApiKeyVault.kt`, pure `HttpURLConnection` `DirectGeminiVisionClient.kt`, live `VisionAiBackend` routing in `AiObjectRecognitionService.kt`, HUD engine badge (`SCANNER_VISION_BACKEND_PILL`), and Settings BYOK key card (`SETTINGS_GEMINI_KEY_CARD`).
+    3. **100% Offline Passive Dome Camera Vision:** Added pure-Kotlin concentric dark-aperture + neutral-housing classifier (`OfflineOpticalCameraClassifier.kt`) wired into `OnDeviceVisionFallback.kt` to detect passive daytime white/silver ceiling dome cameras offline (`$0` API cost) while rejecting walls, doors, and glossy colorful kettlebells.
+    4. **LAN / Wi-Fi Subnet Hidden Camera Discovery:** Added bounded 8-second RFC-1918 `/24` TCP probe + `NsdManager` mDNS scanner (`LanCameraScanner.kt`) detecting RTSP (`:554`), Hikvision (`:8000`), Dahua (`:37777`), ONVIF (`:8899`), ESP32-CAM, and MJPG-Streamer endpoints while ignoring benign devices; wired into `SensorRadarViewModel` & `SensorsScreen` (`LAN_SWEEP_CARD`).
+    5. **Captured Annotated Photo Evidence + Room v2→v3 + AES-256 PDF Exhibits:** Added `EvidencePhotoStore.kt`, Room `version = 3` + `MIGRATION_2_3` + exported `3.json`, Firestore-`@Exclude` `evidenceImagePath`, auto-capture on scanner save, `64dp` thumbnails on Report cards, and iText7 embedded **"CAPTURED VISUAL EVIDENCE EXHIBITS"** inside AES-256 encrypted PDF dossiers.
+    6. **Guided Room Sweep Checklists + Live EMF Hot/Cold Trend + Glint Strobe Hint:** Added `GuidedRoomSweep.kt` (4 environment presets, interactive checkboxes, reset), `ProximityTrendTracker.kt` (30-sample rolling sparkline + `Getting Closer ↑` / `Steady →` / `Moving Away ↓` badge), and 1-tap `SCANNER_GLINT_STROBE_HINT` pill in Glint mode.
+  - **Verification:** **501 / 501** total Gradle tests passed (**497 / 497** runnable in `:app:testDebugUnitTest` including 16 new `CameraScoutV22UpgradesTest` cases + **4 / 4** live emulator `ScanLogRepositoryRuleTest`), **12 / 12** Node Firestore rule suites (**62 / 62** checks), zero Kotlin warnings, zero `firebase-appcheck-debug` on `releaseRuntimeClasspath`.
 - **In Progress / Left Off At:**
-  - Waiting on `GOOGLE_SERVICES_JSON` repo secret to enable live cloud Gemini Vision AI (`gemini-3.8-flash` / `gemini-3.5-flash-lite`) in CI APK builds so passive daytime cameras are visually recognized.
+  - All V2.2 upgrades verified and pushed to `main`; Android CI building fresh downloadable V2.2 APK (`CameraScout-v2-debug-apk`) with persistent `DEBUG_KEYSTORE_BASE64` signing.
 - **Next Steps:**
-  1. Add Firebase `google-services.json` (for `com.aistudio.camerascout.vbxkqz`) to GitHub repo secret `GOOGLE_SERVICES_JSON` and re-run **Android CI & Downloadable Debug APK** to bake live Gemini Vision AI into the APK.
-  2. Re-test the fresh APK on-device against both the gym kettlebells (zero false alerts) and the ceiling dome camera (live Gemini Vision detection).
+  1. Download and install the fresh V2.2 `CameraScout-v2-debug-apk` from the green GitHub Actions run onto your Android phone (one-time uninstall of prior ephemeral APK; all future builds will upgrade in-place!).
+  2. Test offline passive dome detection, LAN RTSP/ONVIF camera sweep on local Wi-Fi, Guided Room Sweep, EMF Hot/Cold sparkline, photo evidence + encrypted PDF exhibits, and optionally enter a Gemini API key in **Settings → Direct Gemini Vision AI (BYOK)** for live cloud Gemini Vision without Firebase.

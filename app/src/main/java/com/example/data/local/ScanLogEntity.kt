@@ -36,7 +36,8 @@ data class ScanLogEntity(
     val notes: String,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
-    val syncState: String = SyncStatus.SYNCED
+    val syncState: String = SyncStatus.SYNCED,
+    val evidenceImagePath: String? = null
 ) {
     fun toDomain(): ScanLog = ScanLog.create(
         id = id,
@@ -54,7 +55,8 @@ data class ScanLogEntity(
         macOrBssid = macOrBssid,
         notes = notes,
         createdAtEpochMs = createdAtEpochMs,
-        updatedAtEpochMs = updatedAtEpochMs
+        updatedAtEpochMs = updatedAtEpochMs,
+        evidenceImagePath = evidenceImagePath
     )
 }
 
@@ -95,6 +97,7 @@ fun ScanLog.toEntity(
         notes = notes.trim().take(2000),
         createdAtEpochMs = createdMs,
         updatedAtEpochMs = updatedMs,
-        syncState = syncState
+        syncState = syncState,
+        evidenceImagePath = evidenceImagePath?.trim()?.takeIf { it.isNotEmpty() }
     )
 }

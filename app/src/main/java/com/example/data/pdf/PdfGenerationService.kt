@@ -16,6 +16,8 @@ import com.example.util.formatUs
 import com.example.util.uppercaseUs
 import com.itextpdf.io.font.PdfEncodings
 import com.itextpdf.io.font.constants.StandardFonts
+import com.itextpdf.io.image.ImageData
+import com.itextpdf.io.image.ImageDataFactory
 import com.itextpdf.kernel.colors.ColorConstants
 import com.itextpdf.kernel.colors.DeviceRgb
 import com.itextpdf.kernel.font.PdfFont
@@ -30,6 +32,7 @@ import com.itextpdf.kernel.pdf.WriterProperties
 import com.itextpdf.layout.Document
 import com.itextpdf.layout.borders.SolidBorder
 import com.itextpdf.layout.element.Cell
+import com.itextpdf.layout.element.Image
 import com.itextpdf.layout.element.Paragraph
 import com.itextpdf.layout.element.Table
 import com.itextpdf.layout.properties.UnitValue
@@ -490,6 +493,20 @@ class PdfGenerationService(
                 document.add(logTable)
             }
 
+            // Optional Captured Visual Evidence Exhibits (omitted cleanly when no valid photos exist)
+            val evidenceExhibits = loadValidEvidenceExhibits(logs)
+            if (evidenceExhibits.isNotEmpty()) {
+                appendVisualEvidenceSection(
+                    document = document,
+                    exhibits = evidenceExhibits,
+                    headerBg = headerBg,
+                    cyanAccent = cyanAccent,
+                    fontRegular = fontRegular,
+                    fontBold = fontBold,
+                    fontMono = fontMono
+                )
+            }
+
             // Bottom Cryptographic Audit Seal Footer
             document.add(Paragraph("\n").setFontSize(6f))
             val footerParagraph = Paragraph(
@@ -502,6 +519,112 @@ class PdfGenerationService(
 
             document.close()
         }
+    }
+
+    private data class PreparedEvidenceExhibit(
+        val log: ScanLog,
+        val imageData: ImageData
+    )
+
+    private fun loadValidEvidenceExhibits(logs: List<ScanLog>): List<PreparedEvidenceExhibit> {
+        return logs.mapNotNull { log ->
+            val path = log.evidenceImagePath?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val file = File(path).takeIf {
+                it.isFile && it.canRead() && it.length() in 1L..MAX_EVIDENCE_IMAGE_BYTES
+            } ?: return@mapNotNull null
+            val imageData = runCatching {
+                val bytes = file.readBytes()
+                if (bytes.isEmpty() || bytes.size.toLong() > MAX_EVIDENCE_IMAGE_BYTES) {
+                    return@runCatching null
+                }
+                if (!isSupportedEvidenceImageHeader(bytes)) {
+                    return@runCatching null
+                }
+                ImageDataFactory.create(bytes)
+            }.getOrNull() ?: return@mapNotNull null
+            PreparedEvidenceExhibit(log = log, imageData = imageData)
+        }
+    }
+
+    private fun appendVisualEvidenceSection(
+        document: Document,
+        exhibits: List<PreparedEvidenceExhibit>,
+        headerBg: DeviceRgb,
+        cyanAccent: DeviceRgb,
+        fontRegular: PdfFont,
+        fontBold: PdfFont,
+        fontMono: PdfFont
+    ) {
+        document.add(Paragraph("\n").setFontSize(6f))
+        val headerTable = Table(UnitValue.createPercentArray(floatArrayOf(100f)))
+            .useAllAvailableWidth()
+            .setMarginBottom(6f)
+        headerTable.addCell(
+            Cell()
+                .setBackgroundColor(headerBg)
+                .setBorder(SolidBorder(cyanAccent, 1f))
+                .setPadding(8f)
+                .add(
+                    Paragraph("CAPTURED VISUAL EVIDENCE EXHIBITS")
+                        .setFont(fontMono)
+                        .setFontSize(10f)
+                        .setFontColor(DeviceRgb(0, 229, 255))
+                )
+                .add(
+                    Paragraph("${exhibits.size} annotated on-device snapshot(s) embedded in this audit dossier.")
+                        .setFont(fontRegular)
+                        .setFontSize(8f)
+                        .setFontColor(DeviceRgb(203, 213, 225))
+                )
+        )
+        document.add(headerTable)
+
+        exhibits.forEachIndexed { idx, exhibit ->
+            val log = exhibit.log
+            val exhibitImage = Image(exhibit.imageData)
+                .setAutoScale(true)
+                .setMaxWidth(260f)
+                .setMaxHeight(180f)
+            val caption = "Exhibit ${idx + 1}: ${log.title} — ${log.roomLocation} (${log.threatLevel})"
+
+            val exhibitCard = Table(UnitValue.createPercentArray(floatArrayOf(100f)))
+                .useAllAvailableWidth()
+                .setKeepTogether(true)
+                .setMarginBottom(8f)
+            exhibitCard.addCell(
+                Cell()
+                    .setBackgroundColor(DeviceRgb(248, 250, 252))
+                    .setBorder(SolidBorder(DeviceRgb(203, 213, 225), 0.8f))
+                    .setPadding(8f)
+                    .add(exhibitImage)
+                    .add(
+                        Paragraph(caption)
+                            .setFont(fontBold)
+                            .setFontSize(8.5f)
+                            .setFontColor(DeviceRgb(15, 23, 42))
+                            .setMarginTop(5f)
+                    )
+            )
+            document.add(exhibitCard)
+        }
+    }
+
+    private fun isSupportedEvidenceImageHeader(bytes: ByteArray): Boolean {
+        val isJpeg = bytes.size >= 3 &&
+            (bytes[0].toInt() and 0xFF) == 0xFF &&
+            (bytes[1].toInt() and 0xFF) == 0xD8 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF
+        if (isJpeg) return true
+
+        return bytes.size >= 8 &&
+            (bytes[0].toInt() and 0xFF) == 0x89 &&
+            bytes[1].toInt() == 0x50 &&
+            bytes[2].toInt() == 0x4E &&
+            bytes[3].toInt() == 0x47 &&
+            bytes[4].toInt() == 0x0D &&
+            bytes[5].toInt() == 0x0A &&
+            bytes[6].toInt() == 0x1A &&
+            bytes[7].toInt() == 0x0A
     }
 
     private fun writeCompanionGcmEnvelope(
@@ -615,6 +738,7 @@ class PdfGenerationService(
     companion object {
         const val AUDIT_REPORTS_DIR: String = "audit_reports"
         const val MAX_CACHED_REPORT_FILES: Int = 10
+        const val MAX_EVIDENCE_IMAGE_BYTES: Long = 2_000_000L
 
         private val exportSequence = AtomicInteger(0)
 

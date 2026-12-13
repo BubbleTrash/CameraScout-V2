@@ -16,15 +16,15 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build APK & Run 479+ Unit/E2E Tests
+    name: Build APK & Run Unit/E2E Tests
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -37,9 +37,14 @@ jobs:
           yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
           "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36.1" >/dev/null || true
 
-      - name: Generate ephemeral debug keystore for CI signing
+      - name: Configure debug keystore (persistent secret or ephemeral CI fallback)
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f debug.keystore ]; then
+          if [ -n "${DEBUG_KEYSTORE_BASE64}" ]; then
+            printf '%s' "${DEBUG_KEYSTORE_BASE64}" | base64 -d > debug.keystore
+            echo "Restored persistent debug.keystore from DEBUG_KEYSTORE_BASE64 secret (supports seamless in-place APK upgrades)."
+          elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \
@@ -49,31 +54,29 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated ephemeral debug.keystore for CI build."
           fi
 
-      - name: Optionally restore google-services.json from secret
+      - name: Optionally restore google-services.json & GEMINI_API_KEY from secrets
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -n "${GOOGLE_SERVICES_JSON}" ]; then
             printf '%s' "${GOOGLE_SERVICES_JSON}" > app/google-services.json
             echo "Restored app/google-services.json from repository secret."
           else
-            echo "No GOOGLE_SERVICES_JSON secret configured; building in offline-first mode."
+            echo "No GOOGLE_SERVICES_JSON secret configured; Firebase cloud AI optional."
+          fi
+          if [ -n "${GEMINI_API_KEY}" ]; then
+            printf 'GEMINI_API_KEY=%s\n' "${GEMINI_API_KEY}" > .env
+            echo "Configured GEMINI_API_KEY in ephemeral CI .env for direct Vision AI."
           fi
 
-      - name: Build Debug APK & Run Unit/DAO/UI/5-Tier E2E Tests
+      - name: Assemble Debug APK
         run: |
           chmod +x ./gradlew
-          ./gradlew assembleDebug :app:testDebugUnitTest --stacktrace
-
-      - name: Verify Release Classpath Has Zero Debug AppCheck Leakage
-        run: |
-          if ./gradlew :app:dependencies --configuration releaseRuntimeClasspath | grep -qiE "firebase-appcheck-debug|DebugAppCheckProviderFactory"; then
-            echo "::error::Found debug AppCheck dependency on releaseRuntimeClasspath!"
-            exit 1
-          fi
-          echo "CLEAN: releaseRuntimeClasspath has zero debug AppCheck dependencies."
+          ./gradlew assembleDebug --stacktrace
 
       - name: Upload Downloadable Debug APK
         uses: actions/upload-artifact@v4
@@ -82,6 +85,17 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Run Unit, DAO, UI & 5-Tier E2E Tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Verify Release Classpath Has Zero Debug AppCheck Leakage
+        run: |
+          if ./gradlew :app:dependencies --configuration releaseRuntimeClasspath | grep -qiE "firebase-appcheck-debug|DebugAppCheckProviderFactory"; then
+            echo "::error::Found debug AppCheck dependency on releaseRuntimeClasspath!"
+            exit 1
+          fi
+          echo "CLEAN: releaseRuntimeClasspath has zero debug AppCheck dependencies."
 
       - name: Upload Test Results Report
         if: always()
@@ -98,16 +112,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 21 (for Firestore Emulator)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
           cache: npm

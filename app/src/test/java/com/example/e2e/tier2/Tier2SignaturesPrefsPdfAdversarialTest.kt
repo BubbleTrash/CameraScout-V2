@@ -497,7 +497,10 @@ class Tier2SignaturesPrefsPdfAdversarialTest {
         migrated.close()
 
         val roomDb = Room.databaseBuilder(context, CameraScoutSignatureDatabase::class.java, dbName)
-            .addMigrations(CameraScoutSignatureDatabase.MIGRATION_1_2)
+            .addMigrations(
+                CameraScoutSignatureDatabase.MIGRATION_1_2,
+                CameraScoutSignatureDatabase.MIGRATION_2_3
+            )
             .allowMainThreadQueries()
             .build()
         try {

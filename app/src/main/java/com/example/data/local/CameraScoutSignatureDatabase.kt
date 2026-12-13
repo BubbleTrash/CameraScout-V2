@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [DeviceSignatureEntity::class, ScanLogEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 abstract class CameraScoutSignatureDatabase : RoomDatabase() {
@@ -128,6 +128,17 @@ abstract class CameraScoutSignatureDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Explicit non-destructive migration from Room v2 -> v3:
+         * Adds nullable local-only `evidenceImagePath` column to `scan_logs` for on-device
+         * annotated photo evidence snapshots without disturbing existing rows or indexes.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE scan_logs ADD COLUMN evidenceImagePath TEXT DEFAULT NULL")
+            }
+        }
+
         @Volatile
         private var INSTANCE: CameraScoutSignatureDatabase? = null
 
@@ -138,7 +149,7 @@ abstract class CameraScoutSignatureDatabase : RoomDatabase() {
                     CameraScoutSignatureDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

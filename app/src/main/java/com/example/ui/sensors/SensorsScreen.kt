@@ -16,21 +16,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -49,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -57,6 +61,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -64,13 +69,16 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.model.SweepEnvironmentPreset
 import com.example.data.model.UltrasonicSonarMode
 import com.example.data.model.WirelessSignalItem
+import com.example.data.sensors.LanCameraFinding
 import com.example.ui.UiTestTags
 import com.example.ui.theme.DetectionColorCoding
 import com.example.ui.theme.DetectionThresholdLegendStrip
 import com.example.ui.theme.LocalCameraScoutColors
 import com.example.ui.theme.TelemetryReadoutLarge
+import com.example.util.ProximityTrend
 import com.example.util.formatUs
 
 /**
@@ -183,7 +191,10 @@ fun SensorsScreen(
                 onZeroBaseline = viewModel::zeroMagnetometerBaseline,
                 onResetPeak = viewModel::resetMagnetometerPeak,
                 onLogReading = viewModel::logMagneticAnomaly,
-                onClearHistory = viewModel::clearMagnetometerHistory
+                onClearHistory = viewModel::clearMagnetometerHistory,
+                onSelectSweepPreset = viewModel::selectSweepPreset,
+                onToggleSweepCheckpoint = viewModel::toggleSweepCheckpoint,
+                onResetGuidedSweep = viewModel::resetGuidedSweep
             )
 
             SensorSubTab.PROXIMITY -> ProximitySonarTabContent(
@@ -215,19 +226,26 @@ fun SensorsScreen(
                 onToggleSweep = viewModel::toggleWirelessSweep,
                 onLogSignal = viewModel::logWirelessSignal,
                 onIntelQueryChanged = viewModel::onIntelQueryChanged,
-                onRunIntelSearch = viewModel::runThreatIntelLookup
+                onRunIntelSearch = viewModel::runThreatIntelLookup,
+                onStartLanSweep = viewModel::startLanCameraSweep,
+                onStopLanSweep = viewModel::stopLanCameraSweep,
+                onLogLanFinding = viewModel::logLanCameraFinding
             )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MagnetometerTabContent(
     state: SensorRadarUiState,
     onZeroBaseline: () -> Unit,
     onResetPeak: () -> Unit,
     onLogReading: () -> Unit,
-    onClearHistory: () -> Unit
+    onClearHistory: () -> Unit,
+    onSelectSweepPreset: (SweepEnvironmentPreset) -> Unit,
+    onToggleSweepCheckpoint: (String) -> Unit,
+    onResetGuidedSweep: () -> Unit
 ) {
     val semantic = LocalCameraScoutColors.current
     val mag = state.magTelemetry
@@ -299,6 +317,94 @@ private fun MagnetometerTabContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                }
+
+                // Compact Hot / Cold Proximity Trend Badge + 32dp Sparkline
+                val trendSnapshot = state.magTrendSnapshot
+                val trendColor = when (trendSnapshot.trend) {
+                    ProximityTrend.GETTING_CLOSER -> semantic.high
+                    ProximityTrend.MOVING_AWAY -> semantic.safe
+                    ProximityTrend.STEADY -> semantic.modalityMagnetic
+                }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = trendColor.copy(alpha = if (semantic.isDaylight) 0.10f else 0.16f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, trendColor.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .testTag(UiTestTags.MAG_TREND_BADGE)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = trendSnapshot.trend.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = trendColor,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (trendSnapshot.history.isEmpty()) {
+                                    "Hot / Cold Homing"
+                                } else {
+                                    "Peak Δ ${trendSnapshot.peakValue.formatUs(1)} µT"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Canvas(
+                            modifier = Modifier
+                                .width(96.dp)
+                                .height(32.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                    RoundedCornerShape(6.dp)
+                                )
+                                .semantics {
+                                    contentDescription = "Magnetometer proximity trend sparkline: ${trendSnapshot.trend.label}"
+                                }
+                        ) {
+                            val midY = size.height * 0.5f
+                            drawLine(
+                                color = semantic.chartGrid,
+                                start = Offset(0f, midY),
+                                end = Offset(size.width, midY),
+                                strokeWidth = 1f
+                            )
+                            val spark = trendSnapshot.normalizedSparkline
+                            if (spark.size >= 2) {
+                                val stepX = size.width / (spark.size - 1).coerceAtLeast(1)
+                                val path = Path()
+                                spark.forEachIndexed { idx, norm ->
+                                    val x = idx * stepX
+                                    val y = size.height - (norm.coerceIn(0f, 1f) * (size.height - 8f)) - 4f
+                                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                                }
+                                drawPath(
+                                    path = path,
+                                    color = trendColor,
+                                    style = Stroke(width = 2.5f, cap = StrokeCap.Round)
+                                )
+                            } else if (spark.size == 1) {
+                                val y = size.height - (spark[0].coerceIn(0f, 1f) * (size.height - 8f)) - 4f
+                                drawCircle(
+                                    color = trendColor,
+                                    radius = 3.5f,
+                                    center = Offset(size.width * 0.5f, y)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -411,6 +517,178 @@ private fun MagnetometerTabContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
+                    }
+                }
+            }
+        }
+
+        // Guided Room Sweep Checklist Card
+        val sweep = state.guidedSweepState
+        val checkpoints = sweep.activeCheckpoints()
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+                .testTag(UiTestTags.SWEEP_GUIDE_CARD)
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Guided Room Sweep",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "${sweep.clearedCount}/${sweep.totalCount} Cleared",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (sweep.isPresetComplete) semantic.safe else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onResetGuidedSweep,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { role = Role.Button }
+                            .testTag(UiTestTags.SWEEP_GUIDE_RESET_BTN)
+                    ) {
+                        Text(
+                            text = "Reset",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                LinearProgressIndicator(
+                    progress = { sweep.progressFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp),
+                    color = if (sweep.isPresetComplete) semantic.safe else MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    SweepEnvironmentPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = sweep.selectedPreset == preset,
+                            onClick = { onSelectSweepPreset(preset) },
+                            label = {
+                                Text(
+                                    text = preset.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        )
+                    }
+                }
+
+                checkpoints.forEach { checkpoint ->
+                    val toolColor = when {
+                        checkpoint.recommendedTool.contains("EMF", ignoreCase = true) -> semantic.modalityMagnetic
+                        checkpoint.recommendedTool.contains("Optical", ignoreCase = true) ||
+                            checkpoint.recommendedTool.contains("IR", ignoreCase = true) -> semantic.modalityIr
+                        checkpoint.recommendedTool.contains("Sonar", ignoreCase = true) ||
+                            checkpoint.recommendedTool.contains("Proximity", ignoreCase = true) -> semantic.modalitySonar
+                        checkpoint.recommendedTool.contains("AI", ignoreCase = true) -> semantic.modalityAi
+                        else -> semantic.modalityWireless
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(
+                                1.dp,
+                                if (checkpoint.isCleared) semantic.safe.copy(alpha = 0.6f)
+                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
+                                RoundedCornerShape(10.dp)
+                            )
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .toggleable(
+                                    value = checkpoint.isCleared,
+                                    role = Role.Checkbox,
+                                    onValueChange = { onToggleSweepCheckpoint(checkpoint.id) }
+                                )
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Checkbox(
+                                checked = checkpoint.isCleared,
+                                onCheckedChange = null
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = checkpoint.title,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (checkpoint.isCleared) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    textDecoration = if (checkpoint.isCleared) {
+                                        TextDecoration.LineThrough
+                                    } else {
+                                        TextDecoration.None
+                                    }
+                                )
+                                Text(
+                                    text = checkpoint.targetHint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (semantic.isDaylight) {
+                                        MaterialTheme.colorScheme.surface
+                                    } else {
+                                        toolColor.copy(alpha = 0.16f)
+                                    },
+                                    modifier = Modifier.border(
+                                        1.dp,
+                                        toolColor.copy(alpha = 0.55f),
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                ) {
+                                    Text(
+                                        text = checkpoint.recommendedTool,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = toolColor,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -701,7 +979,10 @@ private fun WirelessSpectrumTabContent(
     onToggleSweep: () -> Unit,
     onLogSignal: (WirelessSignalItem) -> Unit,
     onIntelQueryChanged: (String) -> Unit,
-    onRunIntelSearch: () -> Unit
+    onRunIntelSearch: () -> Unit,
+    onStartLanSweep: () -> Unit,
+    onStopLanSweep: () -> Unit,
+    onLogLanFinding: (LanCameraFinding) -> Unit
 ) {
     val semantic = LocalCameraScoutColors.current
 
@@ -855,6 +1136,150 @@ private fun WirelessSpectrumTabContent(
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.padding(12.dp)
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // LAN IP Camera Discovery (RTSP / ONVIF / mDNS) Card
+        item(key = "lan_camera_sweep_card") {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+                    .testTag(UiTestTags.LAN_SWEEP_CARD)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Local Wi-Fi Camera Sweep (RTSP / ONVIF)",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = state.lanStatusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (state.isScanningLan) {
+                        LinearProgressIndicator(
+                            progress = { state.lanScanProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp),
+                            color = semantic.modalityWireless,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            if (state.isScanningLan) onStopLanSweep() else onStartLanSweep()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { role = Role.Button }
+                            .testTag(UiTestTags.LAN_SWEEP_BTN)
+                    ) {
+                        Text(
+                            text = if (state.isScanningLan) "Stop LAN Camera Sweep" else "Scan Local Wi-Fi Subnet",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    state.lanFindings.forEach { finding ->
+                        val threatColor = semantic.colorForThreat(finding.threatLevel)
+                        val portsText = if (finding.openPorts.isEmpty()) {
+                            "mDNS"
+                        } else {
+                            finding.openPorts.joinToString(", ")
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, threatColor.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = finding.vendorHint,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = "${finding.ipAddress} • Ports: $portsText",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (semantic.isDaylight) {
+                                            MaterialTheme.colorScheme.surface
+                                        } else {
+                                            threatColor.copy(alpha = 0.18f)
+                                        },
+                                        modifier = Modifier.border(
+                                            1.dp,
+                                            threatColor.copy(alpha = 0.55f),
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = finding.threatLevel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = threatColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "${finding.protocolSummary} • ${finding.riskReason}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { onLogLanFinding(finding) },
+                                        modifier = Modifier
+                                            .defaultMinSize(minWidth = 64.dp, minHeight = 48.dp)
+                                            .semantics { role = Role.Button }
+                                    ) {
+                                        Text(
+                                            text = "Log",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -23,10 +23,12 @@ import com.example.data.local.CameraScoutSignatureDatabase
 import com.example.data.local.DeviceSignatureEntity
 import com.example.data.local.DeviceSignatureRepository
 import com.example.data.local.DeviceSignatureStore
+import com.example.data.local.EvidencePhotoStore
 import com.example.data.network.NetworkReconnectMonitor
 import com.example.data.network.NetworkReconnectSource
 import com.example.data.pdf.PdfAuditExporterPort
 import com.example.data.pdf.PdfGenerationService
+import com.example.data.preferences.ApiKeyVault
 import com.example.data.preferences.PreferencesRepository
 import com.example.data.preferences.ThemeMode
 import com.example.data.repository.CustomDeviceSignatureCloudRepository
@@ -36,6 +38,7 @@ import com.example.data.repository.ScanLogRepository
 import com.example.data.repository.ScanLogStore
 import com.example.data.sensors.AcousticSonarPort
 import com.example.data.sensors.CameraScoutLifecycleSensorCoordinator
+import com.example.data.sensors.LanCameraScanner
 import com.example.data.sensors.LifecycleSensorCoordinator
 import com.example.data.sensors.MagnetometerSensorManager
 import com.example.data.sensors.MagnetometerSource
@@ -184,7 +187,11 @@ open class AppContainer(
     val acousticSonar: AcousticSonarPort,
     val lifecycleSensorCoordinator: LifecycleSensorCoordinator,
     val networkReconnectSource: NetworkReconnectSource,
-    val alertFeedback: AlertFeedbackController
+    val alertFeedback: AlertFeedbackController,
+    val apiKeyVault: ApiKeyVault = ApiKeyVault(appContext),
+    val evidencePhotoStore: EvidencePhotoStore = EvidencePhotoStore(appContext),
+    val lanCameraScanner: LanCameraScanner = LanCameraScanner(appContext, clock = clock, ioDispatcher = dispatchers.io),
+    val buildConfigGeminiKey: String = ""
 ) {
     val applicationScope: CoroutineScope = CoroutineScope(SupervisorJob() + dispatchers.default)
 
@@ -341,6 +348,7 @@ open class AppContainer(
 
     fun onSessionSignedOutCleanup() {
         lifecycleSensorCoordinator.pauseAllHardware()
+        lanCameraScanner.stopSweep()
         (scanLogStore as? OfflineFirstScanLogRepository)?.stopCloudSync()
         (deviceSignatureStore as? OfflineFirstDeviceSignatureStore)?.detachSession()
         _focusedScanSignature.value = null
@@ -362,6 +370,7 @@ open class AppContainer(
 
     open fun release() {
         lifecycleSensorCoordinator.releaseAll()
+        lanCameraScanner.stopSweep()
         (scanLogStore as? OfflineFirstScanLogRepository)?.stopCloudSync()
         (deviceSignatureStore as? OfflineFirstDeviceSignatureStore)?.detachSession()
         (authSessionRepository as? FirebaseAuthSessionRepository)?.release()
@@ -376,6 +385,12 @@ open class AppContainer(
             val dispatchers = app.dispatchers
             val db = CameraScoutSignatureDatabase.getInstance(context)
             val prefsRepo = PreferencesRepository(context)
+            val apiKeyVault = ApiKeyVault(context)
+            val evidencePhotoStore = EvidencePhotoStore(context)
+            val lanCameraScanner = LanCameraScanner(context, clock = clock, ioDispatcher = dispatchers.io)
+            val buildConfigGeminiKey = runCatching {
+                com.example.BuildConfig::class.java.getField("GEMINI_API_KEY").get(null) as? String
+            }.getOrNull().orEmpty().trim()
             val firestore = FirebaseBootstrap.safeFirestore(context)
             val networkMonitor = NetworkReconnectMonitor(context)
 
@@ -384,7 +399,8 @@ open class AppContainer(
                 scanLogDao = db.scanLogDao(),
                 cloudPort = scanLogCloud,
                 clock = clock,
-                ioDispatcher = dispatchers.io
+                ioDispatcher = dispatchers.io,
+                evidencePhotoStore = evidencePhotoStore
             )
 
             val sigLocalRepo = DeviceSignatureRepository(db.deviceSignatureDao())
@@ -410,7 +426,8 @@ open class AppContainer(
             val visionAi = AiObjectRecognitionService(
                 appContext = context,
                 clock = clock,
-                dispatchers = dispatchers
+                dispatchers = dispatchers,
+                apiKeyProvider = { apiKeyVault.getEffectiveApiKey(buildConfigGeminiKey) }
             )
             val alertFeedback = AlertFeedbackController(context)
 
@@ -437,7 +454,11 @@ open class AppContainer(
                 acousticSonar = sonar,
                 lifecycleSensorCoordinator = lifecycleCoord,
                 networkReconnectSource = networkMonitor,
-                alertFeedback = alertFeedback
+                alertFeedback = alertFeedback,
+                apiKeyVault = apiKeyVault,
+                evidencePhotoStore = evidencePhotoStore,
+                lanCameraScanner = lanCameraScanner,
+                buildConfigGeminiKey = buildConfigGeminiKey
             )
             containerRef = container
             return container

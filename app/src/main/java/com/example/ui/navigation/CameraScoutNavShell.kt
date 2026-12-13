@@ -182,7 +182,12 @@ fun CameraScoutNavShell(
     }
 
     androidx.compose.runtime.SideEffect {
-        syncWindowBrightness(covertPolicy)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            syncWindowBrightness(covertPolicy)
+        } else if (brightnessState.applied && !covertPolicy.isCovertActive) {
+            applyWindowBrightness(brightnessState.savedOriginal)
+            brightnessState.applied = false
+        }
     }
 
     // Restore original brightness on ON_PAUSE and re-apply on ON_RESUME without re-registering on theme toggles

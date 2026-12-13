@@ -36,45 +36,70 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Low-latency Firebase AI Logic Vision, Threat Intelligence, and Safety Locator service (M4)
- * implementing [VisionAiPort].
+ * Active Vision AI execution backend resolved dynamically from Firebase configuration and
+ * optional BYOK Gemini API key presence.
+ */
+enum class VisionAiBackend(val label: String) {
+    FIREBASE_CLOUD("Firebase Gemini AI"),
+    DIRECT_API_KEY("Direct Gemini API (BYOK)"),
+    OFFLINE_ON_DEVICE("Offline On-Device Vision")
+}
+
+/**
+ * Low-latency Firebase AI Logic Vision, Direct Gemini BYOK REST Vision, Threat Intelligence, and
+ * Safety Locator service (M4+) implementing [VisionAiPort].
  *
- * Key M4 upgrades:
+ * Key upgrades:
  * 1. **`ThinkingLevel.LOW` on `gemini-3.8-flash`** (both Pass-1 deep scan and Pass-2 crop verify)
  *    reducing reasoning latency while preserving strict anti-hallucination schema accuracy.
  * 2. **`AUTO_HYBRID` model routing**: `gemini-3.5-flash-lite` for continuous live sweeps,
  *    `gemini-3.8-flash` (`ThinkingLevel.LOW`) for manual deep scans.
- * 3. **Parallel Pass-2 ROI crop verification off `Dispatchers.Main`**: executes up to
+ * 3. **Direct Gemini BYOK REST fallback**: when Firebase is unconfigured and the user supplies
+ *    a Gemini API key via [apiKeyProvider], routes Vision, Threat Intel, and Safety Locator
+ *    through [DirectGeminiVisionClient] over HTTPS with `x-goog-api-key`.
+ * 4. **Parallel Pass-2 ROI crop verification off `Dispatchers.Main`**: executes up to
  *    `maxCandidatesToVerify` zoomed crops concurrently on `dispatchers.io`/`dispatchers.default`.
- * 4. **Fence-tolerant, NaN/`"null"`-safe JSON parser**: strips markdown code fences and prevents
+ * 5. **Fence-tolerant, NaN/`"null"`-safe JSON parser**: strips markdown code fences and prevents
  *    Android `JSONObject.optString` literal `"null"` strings or `NaN` coordinate crashes.
- * 5. **Monotonic exponential backoff + genuine [OnDeviceVisionFallback]**: gracefully falls back
- *    to corroborated local optical/EM/RF detection when cloud AI is offline, unconfigured, or
- *    temporarily backing off (`5s -> 10s -> 20s -> 40s -> 60s`).
+ * 6. **Monotonic exponential backoff + genuine [OnDeviceVisionFallback]**: gracefully falls back
+ *    to corroborated local optical/EM/RF + offline concentric dome detection when cloud AI is
+ *    offline, unconfigured, or temporarily backing off (`5s -> 10s -> 20s -> 40s -> 60s`).
  */
 class AiObjectRecognitionService(
     private val appContext: Context? = null,
     private val clock: MonotonicClock = SystemMonotonicClock,
     private val dispatchers: DispatcherProvider = DefaultDispatcherProvider,
     private val onDeviceFallback: OnDeviceVisionFallback = OnDeviceVisionFallback(),
-    private val activeSignaturesProvider: () -> List<DeviceSignatureEntity> = { DeviceSignatureCatalog.defaultSignatures }
+    private val activeSignaturesProvider: () -> List<DeviceSignatureEntity> = { DeviceSignatureCatalog.defaultSignatures },
+    private val apiKeyProvider: () -> String = { "" },
+    private val directVisionClient: DirectGeminiVisionClient = DirectGeminiVisionClient(dispatchers = dispatchers)
 ) : VisionAiPort {
 
     private val consecutiveFailures = AtomicInteger(0)
     private val backoffUntilUptimeMs = AtomicLong(0L)
 
-    override val isCloudConfigured: Boolean
+    private val isFirebaseConfigured: Boolean
         get() = appContext?.let { FirebaseBootstrap.isConfigured(it) }
             ?: (FirebaseBootstrap.safeAuth() != null)
+
+    val activeBackend: VisionAiBackend
+        get() = when {
+            isFirebaseConfigured -> VisionAiBackend.FIREBASE_CLOUD
+            apiKeyProvider().trim().isNotBlank() -> VisionAiBackend.DIRECT_API_KEY
+            else -> VisionAiBackend.OFFLINE_ON_DEVICE
+        }
+
+    override val isCloudConfigured: Boolean
+        get() = activeBackend != VisionAiBackend.OFFLINE_ON_DEVICE
 
     fun isInErrorBackoff(): Boolean = clock.uptimeMs() < backoffUntilUptimeMs.get()
 
@@ -270,8 +295,9 @@ class AiObjectRecognitionService(
     }
 
     /**
-     * [VisionAiPort] entry point accepting compressed JPEG bytes with automatic offline/backoff
-     * fallback to [OnDeviceVisionFallback] and off-main-thread execution.
+     * [VisionAiPort] entry point accepting compressed JPEG bytes with automatic routing across
+     * Firebase Cloud AI, Direct Gemini BYOK REST API, and offline corroborated/optical fallback
+     * ([OnDeviceVisionFallback]) executed off the main thread.
      */
     override suspend fun analyzeFrame(
         frameJpeg: ByteArray,
@@ -283,27 +309,18 @@ class AiObjectRecognitionService(
         useFastModel: Boolean
     ): Result<AiVisionFrameResult> = withContext(dispatchers.io) {
         val startMs = clock.uptimeMs()
-        if (!isCloudConfigured || isInErrorBackoff() || frameJpeg.isEmpty()) {
-            val fallback = onDeviceFallback.analyze(
-                roomLocation = roomLocation,
-                telemetryContext = telemetryContext,
-                activeSignatures = activeSignaturesProvider(),
-                nowUptimeMs = clock.uptimeMs()
-            )
+        val backend = activeBackend
+        if (backend == VisionAiBackend.OFFLINE_ON_DEVICE || isInErrorBackoff() || frameJpeg.isEmpty()) {
             return@withContext Result.success(
-                fallback.copy(latencyMs = (clock.uptimeMs() - startMs).coerceAtLeast(0L))
-            )
-        }
-
-        val bitmap = BitmapFactory.decodeByteArray(frameJpeg, 0, frameJpeg.size)
-            ?: return@withContext Result.success(
-                onDeviceFallback.analyze(
+                runOfflineFallback(
+                    frameJpeg = frameJpeg,
+                    existingBitmap = null,
                     roomLocation = roomLocation,
                     telemetryContext = telemetryContext,
-                    activeSignatures = activeSignaturesProvider(),
-                    nowUptimeMs = clock.uptimeMs()
+                    startMs = startMs
                 )
             )
+        }
 
         val wirelessSummary = if (telemetryContext.wirelessSignals.isEmpty()) {
             "No nearby RF sweep telemetry"
@@ -312,6 +329,82 @@ class AiObjectRecognitionService(
                 "${it.nameOrSsid} (${it.vendorHint}, ${it.rssiDbm} dBm)"
             }
         }
+
+        if (backend == VisionAiBackend.DIRECT_API_KEY) {
+            val apiKey = apiKeyProvider().trim()
+            val promptText = buildVisionAnalysisPrompt(
+                roomLocation = roomLocation,
+                filterModeName = telemetryContext.filterModeName,
+                opticalHotspotsCount = telemetryContext.opticalHotspots.size,
+                currentMagneticUt = telemetryContext.currentMagneticUt,
+                targetFilterFocus = telemetryContext.targetFilterFocus,
+                cameraZoomRatio = telemetryContext.cameraZoomRatio,
+                activeWirelessSummary = wirelessSummary,
+                signatureCatalogDigest = activeCatalogDigest,
+                includeExplicitJsonSchema = true
+            )
+
+            val directResult = try {
+                withTimeout(VISION_TIMEOUT_MS) {
+                    directVisionClient.analyzeCameraFrame(
+                        apiKey = apiKey,
+                        jpegBytes = frameJpeg,
+                        prompt = promptText,
+                        useFastModel = useFastModel
+                    )
+                }
+            } catch (e: TimeoutCancellationException) {
+                Result.failure(IllegalStateException("Direct Gemini Vision API timed out."))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+
+            return@withContext directResult.fold(
+                onSuccess = { jsonText ->
+                    val (summary, parsedDevices) = parseVisionResponseJson(
+                        jsonString = jsonText,
+                        roomLocation = roomLocation,
+                        cameraZoomRatio = telemetryContext.cameraZoomRatio
+                    )
+                    recordCloudSuccess()
+                    Result.success(
+                        AiVisionFrameResult(
+                            sceneSummary = summary,
+                            devices = parsedDevices,
+                            usedFastModel = useFastModel,
+                            fromOfflineFallback = false,
+                            latencyMs = (clock.uptimeMs() - startMs).coerceAtLeast(0L)
+                        )
+                    )
+                },
+                onFailure = { err ->
+                    recordCloudFailure()
+                    runCatching { Log.e(TAG, "Direct Gemini Vision API failed: ${err.localizedMessage}") }
+                    Result.success(
+                        runOfflineFallback(
+                            frameJpeg = frameJpeg,
+                            existingBitmap = null,
+                            roomLocation = roomLocation,
+                            telemetryContext = telemetryContext,
+                            startMs = startMs
+                        )
+                    )
+                }
+            )
+        }
+
+        val bitmap = safeDecodeJpeg(frameJpeg)
+            ?: return@withContext Result.success(
+                runOfflineFallback(
+                    frameJpeg = ByteArray(0),
+                    existingBitmap = null,
+                    roomLocation = roomLocation,
+                    telemetryContext = telemetryContext,
+                    startMs = startMs
+                )
+            )
 
         try {
             val cloudResult = analyzeCameraFrame(
@@ -348,14 +441,14 @@ class AiObjectRecognitionService(
                     )
                 },
                 onFailure = {
-                    val fallback = onDeviceFallback.analyze(
-                        roomLocation = roomLocation,
-                        telemetryContext = telemetryContext,
-                        activeSignatures = activeSignaturesProvider(),
-                        nowUptimeMs = clock.uptimeMs()
-                    )
                     Result.success(
-                        fallback.copy(latencyMs = (clock.uptimeMs() - startMs).coerceAtLeast(0L))
+                        runOfflineFallback(
+                            frameJpeg = frameJpeg,
+                            existingBitmap = bitmap,
+                            roomLocation = roomLocation,
+                            telemetryContext = telemetryContext,
+                            startMs = startMs
+                        )
                     )
                 }
             )
@@ -371,19 +464,63 @@ class AiObjectRecognitionService(
         if (cleanQuery.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Enter an SSID, MAC OUI, or device model to investigate."))
         }
-        if (isCloudConfigured && !isInErrorBackoff()) {
-            val cloud = lookupThreatWithGoogleSearch(cleanQuery)
-            if (cloud.isSuccess) {
-                val r = cloud.getOrThrow()
-                return@withContext Result.success(
-                    ThreatIntelResult(
-                        answerText = r.answerText,
-                        searchQueries = r.searchQueries,
-                        sources = r.sources,
-                        searchSuggestionsHtml = r.searchSuggestionsHtml,
-                        isOfflineFallback = false
-                    )
-                )
+        val backend = activeBackend
+        if (!isInErrorBackoff()) {
+            when (backend) {
+                VisionAiBackend.FIREBASE_CLOUD -> {
+                    val cloud = lookupThreatWithGoogleSearch(cleanQuery)
+                    if (cloud.isSuccess) {
+                        val r = cloud.getOrThrow()
+                        return@withContext Result.success(
+                            ThreatIntelResult(
+                                answerText = r.answerText,
+                                searchQueries = r.searchQueries,
+                                sources = r.sources,
+                                searchSuggestionsHtml = r.searchSuggestionsHtml,
+                                isOfflineFallback = false
+                            )
+                        )
+                    }
+                }
+                VisionAiBackend.DIRECT_API_KEY -> {
+                    val apiKey = apiKeyProvider().trim()
+                    val prompt = """
+                        You are a counter-surveillance hardware and wireless security analyst.
+                        Investigate this device, SSID, MAC OUI vendor, or hidden camera model: "$cleanQuery".
+                        Explain clearly and concisely:
+                        1. Whether this hardware/SSID is associated with hidden cameras, IoT video modules, or benign smart home electronics.
+                        2. Specific infrared (850nm/940nm), optical lens reflection, or RF/magnetic indicators to verify it physically.
+                        3. Recommended privacy remediation steps.
+                    """.trimIndent()
+                    val direct = try {
+                        withTimeout(GROUNDED_TIMEOUT_MS) {
+                            directVisionClient.generateTextPrompt(
+                                apiKey = apiKey,
+                                prompt = prompt,
+                                model = DirectGeminiVisionClient.DEFAULT_DEEP_MODEL
+                            )
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                    if (direct.isSuccess) {
+                        recordCloudSuccess()
+                        return@withContext Result.success(
+                            ThreatIntelResult(
+                                answerText = direct.getOrThrow(),
+                                searchQueries = listOf(cleanQuery),
+                                sources = emptyList(),
+                                searchSuggestionsHtml = null,
+                                isOfflineFallback = false
+                            )
+                        )
+                    } else {
+                        recordCloudFailure()
+                    }
+                }
+                VisionAiBackend.OFFLINE_ON_DEVICE -> Unit
             }
         }
         // Honest offline local OUI + signature catalog intelligence lookup
@@ -399,7 +536,8 @@ class AiObjectRecognitionService(
         if (cleanQuery.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Enter a city, neighborhood, or address to search local safety resources."))
         }
-        if (!isCloudConfigured || isInErrorBackoff()) {
+        val backend = activeBackend
+        if (backend == VisionAiBackend.OFFLINE_ON_DEVICE || isInErrorBackoff()) {
             return@withContext Result.success(
                 SafetyLocatorResult(
                     answerText = "Cloud Maps lookup is unavailable offline. For \"$cleanQuery\", contact local emergency services, front desk management, or a certified TSCM professional directly once reconnected.",
@@ -407,6 +545,48 @@ class AiObjectRecognitionService(
                     hasMapsAttribution = false,
                     isOfflineFallback = true
                 )
+            )
+        }
+        if (backend == VisionAiBackend.DIRECT_API_KEY) {
+            val apiKey = apiKeyProvider().trim()
+            val coordNote = if (latitude != null && longitude != null) {
+                " (near coordinates ${latitude.formatUs(4)}, ${longitude.formatUs(4)})"
+            } else {
+                ""
+            }
+            val prompt = """
+                A traveler or resident conducting a privacy and hidden camera inspection needs local assistance or safe relocation guidance for: "$cleanQuery"$coordNote.
+                Provide practical guidance on contacting local police non-emergency/emergency lines, certified TSCM privacy inspection services, tenant/traveler privacy support steps, and safe relocation considerations for this area. Do not fabricate phone numbers or unverified street addresses.
+            """.trimIndent()
+            val direct = try {
+                withTimeout(GROUNDED_TIMEOUT_MS) {
+                    directVisionClient.generateTextPrompt(
+                        apiKey = apiKey,
+                        prompt = prompt,
+                        model = DirectGeminiVisionClient.DEFAULT_DEEP_MODEL
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+            return@withContext direct.fold(
+                onSuccess = { text ->
+                    recordCloudSuccess()
+                    Result.success(
+                        SafetyLocatorResult(
+                            answerText = text,
+                            sources = emptyList(),
+                            hasMapsAttribution = false,
+                            isOfflineFallback = false
+                        )
+                    )
+                },
+                onFailure = { err ->
+                    recordCloudFailure()
+                    Result.failure(err)
+                }
             )
         }
         findSafetyHelpWithGoogleMaps(cleanQuery, latitude, longitude).map { grounded ->
@@ -431,7 +611,8 @@ class AiObjectRecognitionService(
         activeWirelessSummary: String = "2.4GHz/5GHz Wi-Fi & BLE Active",
         signatureCatalogDigest: String = ""
     ): Result<Pair<String, List<AiRecognizedDevice>>> = withContext(dispatchers.io) {
-        if (!isCloudConfigured) {
+        val backend = activeBackend
+        if (backend == VisionAiBackend.OFFLINE_ON_DEVICE) {
             return@withContext Result.failure(IllegalStateException("Cloud AI Vision is not configured in offline mode."))
         }
         if (isInErrorBackoff()) {
@@ -442,66 +623,40 @@ class AiObjectRecognitionService(
         try {
             val maxDim = if (useFastModel) 896 else 1024
             val scaledBitmap = scaleBitmapUnderLimit(bitmap, maxDim)
-            val response = try {
-                val focusInstruction = when (targetFilterFocus) {
-                    "CAMERAS_AND_BUGS_ONLY" -> """
-                        TARGET SCOPE — CAMERAS & SURVEILLANCE DEVICES ONLY:
-                        1. VISIBLE WORKING SECURITY CAMERAS (category = SECURITY_CAMERA, threatLevel = HIGH):
-                           Detect ANY visible security camera, CCTV dome or turret camera, bullet/box IP camera, indoor pan-tilt or tabletop Wi-Fi camera (Wyze, Ring, Nest, Arlo, Blink, Eufy, Tapo, Reolink, Hikvision, Dahua, Amcrest, UniFi, Xiaomi), video doorbell, baby monitor camera, webcam, dashcam, action camera, or standalone camera lens/IR-LED ring.
-                        2. HIDDEN / COVERT CAMERAS (category = HIDDEN_CAMERA, threatLevel = CRITICAL):
-                           Detect pinhole cameras inside USB chargers, smoke detectors, digital clocks, outlets, vents, screws, coat hooks, mirrors, or mini black Wi-Fi cubes ONLY when an actual lens aperture, dark glass eye, or IR LED array is visually discernible.
-                        3. LISTENING DEVICES / RF TRACKERS (category = LISTENING_DEVICE or TRACKER_RF_BUG):
-                           Detect standalone audio bugs, voice recorders, or covert GPS/BLE trackers ONLY if clearly visible.
-                        DO NOT report ordinary household objects (walls, ceilings, doors, blinds, furniture, light bulbs, lamps, TVs, outlets without lenses, smoke alarms without visible lenses, cups, plants, shadows) in this mode!
-                    """.trimIndent()
-                    "CONCEALMENT_HOSTS" -> """
-                        TARGET SCOPE — CAMERAS & HIGH-RISK CONCEALMENT HOSTS:
-                        Detect any visible security camera (SECURITY_CAMERA) or hidden camera (HIDDEN_CAMERA) first, plus close-up views of common concealment fixtures (smoke detectors, bedside digital clocks, USB wall chargers, air vents, corner PIR sensors) that warrant lens inspection. Do NOT label bare walls, furniture, or room clutter.
-                    """.trimIndent()
-                    "HIGH_THREAT_ONLY" -> """
-                        TARGET SCOPE — CONFIRMED CAMERAS & HIGH-CONFIDENCE THREATS ONLY:
-                        Report ONLY clearly visible working security cameras (SECURITY_CAMERA), confirmed hidden/pinhole cameras (HIDDEN_CAMERA), or visible listening bugs (LISTENING_DEVICE) with confidence >= 75. Return an empty array [] for everything else.
-                    """.trimIndent()
-                    else -> """
-                        TARGET SCOPE — ALL CAMERAS & VISIBLE ELECTRONICS:
-                        Prioritize detecting any visible working security cameras (SECURITY_CAMERA) and hidden cameras (HIDDEN_CAMERA), then clearly visible consumer electronics (routers, smart speakers, TVs, laptops, phones, smart sensors). NEVER label non-electronic items (walls, doors, furniture, shadows, textiles, plants).
-                    """.trimIndent()
-                }
+            val jsonString = try {
+                val promptText = buildVisionAnalysisPrompt(
+                    roomLocation = roomLocation,
+                    filterModeName = filterModeName,
+                    opticalHotspotsCount = opticalHotspotsCount,
+                    currentMagneticUt = currentMagneticUt,
+                    targetFilterFocus = targetFilterFocus,
+                    cameraZoomRatio = cameraZoomRatio,
+                    activeWirelessSummary = activeWirelessSummary,
+                    signatureCatalogDigest = signatureCatalogDigest,
+                    includeExplicitJsonSchema = (backend == VisionAiBackend.DIRECT_API_KEY)
+                )
 
-                val catalogSection = if (signatureCatalogDigest.isNotBlank()) {
-                    """
-                    REFERENCE VISUAL SIGNATURES (match exact [id] in matchedSignatureId only when the object genuinely matches):
-                    $signatureCatalogDigest
-                    """.trimIndent()
+                if (backend == VisionAiBackend.DIRECT_API_KEY) {
+                    val jpegBytes = encodeBitmapToJpegBytes(scaledBitmap)
+                    withTimeout(VISION_TIMEOUT_MS) {
+                        directVisionClient.analyzeCameraFrame(
+                            apiKey = apiKeyProvider().trim(),
+                            jpegBytes = jpegBytes,
+                            prompt = promptText,
+                            useFastModel = useFastModel
+                        ).getOrThrow()
+                    }
                 } else {
-                    ""
-                }
-
-                val promptText = """
-                    You are CameraScout's precision forensic vision detector inspecting a real smartphone camera frame in "$roomLocation" (Filter: $filterModeName, Zoom: ${cameraZoomRatio.formatUs(1)}x).
-                    Auxiliary sensor context (supporting context only — NEVER invent a visual object just because a sensor reading is non-zero):
-                    - Optical IR/Glint cues in frame: $opticalHotspotsCount
-                    - Ambient magnetometer reading: ${currentMagneticUt.formatUs(1)} uT
-                    - Nearby wireless context: $activeWirelessSummary
-
-                    $focusInstruction
-
-                    $catalogSection
-
-                    STRICT GROUNDING & ANTI-HALLUCINATION RULES:
-                    1. INSPECT THE ENTIRE IMAGE CAREFULLY for real camera lenses (dark circular glass optics, smoked domes, security camera housings, pan-tilt heads, swivel brackets, IR LED rings around lenses, camera status LEDs). If a working security camera is visible ANYWHERE in the frame — close-up, angled, mounted on a wall/ceiling, or sitting on a desk/shelf — you MUST detect it accurately with a tight bounding box around the entire camera body.
-                    2. ZERO FALSE POSITIVES: If NO target camera or device is clearly and unmistakably visible in the image, return an EMPTY "detections" array ([]) and set "overallRisk" to "LOW". NEVER guess, hallucinate, or label plain walls, ceilings, doorframes, curtains, shadows, light fixtures, or ordinary furniture as cameras or bugs.
-                    3. BOUNDING BOX FORMAT: Return tight integer coordinates in 0..1000 scale: boxYMin (top), boxXMin (left), boxYMax (bottom), boxXMax (right). Ensure the box tightly frames the actual object you see.
-                """.trimIndent()
-
-                val activeModel = if (useFastModel) fastRealtimeVisionModel else visionModel
-                withTimeout(VISION_TIMEOUT_MS) {
-                    activeModel.generateContent(
-                        content {
-                            image(scaledBitmap)
-                            text(promptText)
-                        }
-                    )
+                    val activeModel = if (useFastModel) fastRealtimeVisionModel else visionModel
+                    val response = withTimeout(VISION_TIMEOUT_MS) {
+                        activeModel.generateContent(
+                            content {
+                                image(scaledBitmap)
+                                text(promptText)
+                            }
+                        )
+                    }
+                    response.text ?: throw IllegalStateException("AI Vision model returned an empty response.")
                 }
             } finally {
                 if (scaledBitmap !== bitmap && !scaledBitmap.isRecycled) {
@@ -509,7 +664,6 @@ class AiObjectRecognitionService(
                 }
             }
 
-            val jsonString = response.text ?: throw IllegalStateException("AI Vision model returned an empty response.")
             val parsed = parseVisionResponseJson(
                 jsonString = jsonString,
                 roomLocation = roomLocation,
@@ -527,6 +681,149 @@ class AiObjectRecognitionService(
             recordCloudFailure()
             runCatching { Log.e(TAG, "AI frame recognition failed", e) }
             Result.failure(e)
+        }
+    }
+
+    private fun buildVisionAnalysisPrompt(
+        roomLocation: String,
+        filterModeName: String,
+        opticalHotspotsCount: Int,
+        currentMagneticUt: Float,
+        targetFilterFocus: String,
+        cameraZoomRatio: Float,
+        activeWirelessSummary: String,
+        signatureCatalogDigest: String,
+        includeExplicitJsonSchema: Boolean
+    ): String {
+        val focusInstruction = when (targetFilterFocus) {
+            "CAMERAS_AND_BUGS_ONLY" -> """
+                TARGET SCOPE — CAMERAS & SURVEILLANCE DEVICES ONLY:
+                1. VISIBLE WORKING SECURITY CAMERAS (category = SECURITY_CAMERA, threatLevel = HIGH):
+                   Detect ANY visible security camera, CCTV dome or turret camera, bullet/box IP camera, indoor pan-tilt or tabletop Wi-Fi camera (Wyze, Ring, Nest, Arlo, Blink, Eufy, Tapo, Reolink, Hikvision, Dahua, Amcrest, UniFi, Xiaomi), video doorbell, baby monitor camera, webcam, dashcam, action camera, or standalone camera lens/IR-LED ring.
+                2. HIDDEN / COVERT CAMERAS (category = HIDDEN_CAMERA, threatLevel = CRITICAL):
+                   Detect pinhole cameras inside USB chargers, smoke detectors, digital clocks, outlets, vents, screws, coat hooks, mirrors, or mini black Wi-Fi cubes ONLY when an actual lens aperture, dark glass eye, or IR LED array is visually discernible.
+                3. LISTENING DEVICES / RF TRACKERS (category = LISTENING_DEVICE or TRACKER_RF_BUG):
+                   Detect standalone audio bugs, voice recorders, or covert GPS/BLE trackers ONLY if clearly visible.
+                DO NOT report ordinary household objects (walls, ceilings, doors, blinds, furniture, light bulbs, lamps, TVs, outlets without lenses, smoke alarms without visible lenses, cups, plants, shadows) in this mode!
+            """.trimIndent()
+            "CONCEALMENT_HOSTS" -> """
+                TARGET SCOPE — CAMERAS & HIGH-RISK CONCEALMENT HOSTS:
+                Detect any visible security camera (SECURITY_CAMERA) or hidden camera (HIDDEN_CAMERA) first, plus close-up views of common concealment fixtures (smoke detectors, bedside digital clocks, USB wall chargers, air vents, corner PIR sensors) that warrant lens inspection. Do NOT label bare walls, furniture, or room clutter.
+            """.trimIndent()
+            "HIGH_THREAT_ONLY" -> """
+                TARGET SCOPE — CONFIRMED CAMERAS & HIGH-CONFIDENCE THREATS ONLY:
+                Report ONLY clearly visible working security cameras (SECURITY_CAMERA), confirmed hidden/pinhole cameras (HIDDEN_CAMERA), or visible listening bugs (LISTENING_DEVICE) with confidence >= 75. Return an empty array [] for everything else.
+            """.trimIndent()
+            else -> """
+                TARGET SCOPE — ALL CAMERAS & VISIBLE ELECTRONICS:
+                Prioritize detecting any visible working security cameras (SECURITY_CAMERA) and hidden cameras (HIDDEN_CAMERA), then clearly visible consumer electronics (routers, smart speakers, TVs, laptops, phones, smart sensors). NEVER label non-electronic items (walls, doors, furniture, shadows, textiles, plants).
+            """.trimIndent()
+        }
+
+        val catalogSection = if (signatureCatalogDigest.isNotBlank()) {
+            """
+            REFERENCE VISUAL SIGNATURES (match exact [id] in matchedSignatureId only when the object genuinely matches):
+            $signatureCatalogDigest
+            """.trimIndent()
+        } else {
+            ""
+        }
+
+        val jsonSchemaSection = if (includeExplicitJsonSchema) {
+            """
+            REQUIRED JSON OUTPUT FORMAT (respond ONLY with valid JSON matching this schema):
+            {
+              "overallRisk": "LOW" | "MEDIUM" | "HIGH" | "CRITICAL",
+              "sceneSummary": "Concise factual summary of what is actually visible",
+              "detections": [
+                {
+                  "objectName": "Specific camera or device name",
+                  "matchedSignatureId": "Exact [id] from catalog or empty string",
+                  "deviceCategory": "SECURITY_CAMERA" | "HIDDEN_CAMERA" | "LISTENING_DEVICE" | "TRACKER_RF_BUG" | "CONSUMER_ELECTRONICS" | "NETWORK_INFRASTRUCTURE" | "SMART_HOME_SENSOR",
+                  "cameraVisualCues": "Concrete visual evidence seen in the frame",
+                  "concealmentHost": "Mounting surface or host object",
+                  "threatLevel": "LOW" | "MEDIUM" | "HIGH" | "CRITICAL",
+                  "confidence": 0..100,
+                  "electronicSignature": "Likely hardware profile",
+                  "shapeProfile": "Observed physical housing geometry",
+                  "irSignalStatus": "Observed IR LED ring or status LED",
+                  "glintSignature": "Observed glass lens or bezel reflection",
+                  "estimatedRangeMeters": 0.2..12.0,
+                  "explanation": "Brief factual justification",
+                  "mitigationStep": "Practical next verification step",
+                  "boxYMin": 0..1000,
+                  "boxXMin": 0..1000,
+                  "boxYMax": 0..1000,
+                  "boxXMax": 0..1000
+                }
+              ]
+            }
+            """.trimIndent()
+        } else {
+            ""
+        }
+
+        return """
+            You are CameraScout's precision forensic vision detector inspecting a real smartphone camera frame in "$roomLocation" (Filter: $filterModeName, Zoom: ${cameraZoomRatio.formatUs(1)}x).
+            Auxiliary sensor context (supporting context only — NEVER invent a visual object just because a sensor reading is non-zero):
+            - Optical IR/Glint cues in frame: $opticalHotspotsCount
+            - Ambient magnetometer reading: ${currentMagneticUt.formatUs(1)} uT
+            - Nearby wireless context: $activeWirelessSummary
+
+            $focusInstruction
+
+            $catalogSection
+
+            STRICT GROUNDING & ANTI-HALLUCINATION RULES:
+            1. INSPECT THE ENTIRE IMAGE CAREFULLY for real camera lenses (dark circular glass optics, smoked domes, security camera housings, pan-tilt heads, swivel brackets, IR LED rings around lenses, camera status LEDs). If a working security camera is visible ANYWHERE in the frame — close-up, angled, mounted on a wall/ceiling, or sitting on a desk/shelf — you MUST detect it accurately with a tight bounding box around the entire camera body.
+            2. ZERO FALSE POSITIVES: If NO target camera or device is clearly and unmistakably visible in the image, return an EMPTY "detections" array ([]) and set "overallRisk" to "LOW". NEVER guess, hallucinate, or label plain walls, ceilings, doorframes, curtains, shadows, light fixtures, or ordinary furniture as cameras or bugs.
+            3. BOUNDING BOX FORMAT: Return tight integer coordinates in 0..1000 scale: boxYMin (top), boxXMin (left), boxYMax (bottom), boxXMax (right). Ensure the box tightly frames the actual object you see.
+
+            $jsonSchemaSection
+        """.trimIndent()
+    }
+
+    private fun safeDecodeJpeg(frameJpeg: ByteArray): Bitmap? {
+        if (frameJpeg.size < 4) return null
+        return runCatching {
+            BitmapFactory.decodeByteArray(frameJpeg, 0, frameJpeg.size)
+        }.getOrNull()
+    }
+
+    private fun encodeBitmapToJpegBytes(bitmap: Bitmap, quality: Int = 85): ByteArray {
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(50, 95), stream)
+        return stream.toByteArray()
+    }
+
+    private fun runOfflineFallback(
+        frameJpeg: ByteArray,
+        existingBitmap: Bitmap?,
+        roomLocation: String,
+        telemetryContext: VisionTelemetryContext,
+        startMs: Long
+    ): AiVisionFrameResult {
+        var decoded: Bitmap? = null
+        return try {
+            val bitmapForClassifier = when {
+                existingBitmap != null && !existingBitmap.isRecycled -> existingBitmap
+                else -> {
+                    decoded = safeDecodeJpeg(frameJpeg)
+                    decoded
+                }
+            }
+            val fallback = onDeviceFallback.analyze(
+                roomLocation = roomLocation,
+                telemetryContext = telemetryContext,
+                activeSignatures = activeSignaturesProvider(),
+                nowUptimeMs = clock.uptimeMs(),
+                frameBitmap = bitmapForClassifier
+            )
+            fallback.copy(latencyMs = (clock.uptimeMs() - startMs).coerceAtLeast(0L))
+        } finally {
+            if (decoded != null && !decoded.isRecycled) {
+                decoded.recycle()
+            }
         }
     }
 
@@ -611,6 +908,10 @@ class AiObjectRecognitionService(
         candidate: AiRecognizedDevice,
         roomLocation: String
     ): Result<AiRecognizedDevice?> {
+        val backend = activeBackend
+        if (backend == VisionAiBackend.OFFLINE_ON_DEVICE) {
+            return Result.success(candidate)
+        }
         val rect = computeExpandedCropRect(
             bitmapWidth = fullBitmap.width,
             bitmapHeight = fullBitmap.height,
@@ -624,7 +925,7 @@ class AiObjectRecognitionService(
         return try {
             cropped = Bitmap.createBitmap(fullBitmap, rect.left, rect.top, rect.width(), rect.height())
             scaled = scaleBitmapUnderLimit(cropped, 768)
-            val prompt = """
+            val basePrompt = """
                 You are performing a 2x zoomed close-up forensic verification crop inside "$roomLocation".
                 Initial full-frame detection candidate: "${candidate.objectName}" (category: ${candidate.deviceCategory}, initial confidence: ${candidate.confidence}%).
                 Inspect this zoomed crop closely for an actual optical camera lens (dark circular glass eye, smoked CCTV dome, IR LED ring, bullet/pan-tilt security camera body, or covert pinhole lens) or surveillance bug.
@@ -632,15 +933,33 @@ class AiObjectRecognitionService(
                 - Set "confirmed": false if this close-up reveals an ordinary screw, dark shadow, blank outlet hole, wall mark, light fixture, or benign non-camera household item.
             """.trimIndent()
 
-            val response = withTimeout(CROP_TIMEOUT_MS) {
-                cropVerificationModel.generateContent(
-                    content {
-                        image(scaled)
-                        text(prompt)
-                    }
-                )
+            val json = if (backend == VisionAiBackend.DIRECT_API_KEY) {
+                val directPrompt = """
+                    $basePrompt
+
+                    Respond ONLY with valid JSON:
+                    {"confirmed": true|false, "refinedName": "string", "deviceCategory": "SECURITY_CAMERA"|"HIDDEN_CAMERA"|"LISTENING_DEVICE"|"TRACKER_RF_BUG"|"CONSUMER_ELECTRONICS"|"NETWORK_INFRASTRUCTURE"|"SMART_HOME_SENSOR", "threatLevel": "LOW"|"MEDIUM"|"HIGH"|"CRITICAL", "refinedConfidence": 0..100, "visualEvidence": "string"}
+                """.trimIndent()
+                val cropJpeg = encodeBitmapToJpegBytes(scaled)
+                withTimeout(CROP_TIMEOUT_MS) {
+                    directVisionClient.analyzeCameraFrame(
+                        apiKey = apiKeyProvider().trim(),
+                        jpegBytes = cropJpeg,
+                        prompt = directPrompt,
+                        useFastModel = false
+                    ).getOrThrow()
+                }
+            } else {
+                val response = withTimeout(CROP_TIMEOUT_MS) {
+                    cropVerificationModel.generateContent(
+                        content {
+                            image(scaled)
+                            text(basePrompt)
+                        }
+                    )
+                }
+                response.text ?: throw IllegalStateException("Empty crop verification response")
             }
-            val json = response.text ?: throw IllegalStateException("Empty crop verification response")
             Result.success(parseCropVerificationJson(json, candidate))
         } catch (e: CancellationException) {
             throw e
@@ -657,7 +976,7 @@ class AiObjectRecognitionService(
     }
 
     suspend fun lookupThreatWithGoogleSearch(query: String): Result<GroundedIntelResult> = withContext(dispatchers.io) {
-        if (!isCloudConfigured) {
+        if (!isFirebaseConfigured) {
             return@withContext Result.failure(IllegalStateException("Google Search grounding unavailable offline."))
         }
         try {
@@ -721,7 +1040,7 @@ class AiObjectRecognitionService(
         latitude: Double? = null,
         longitude: Double? = null
     ): Result<GroundedIntelResult> = withContext(dispatchers.io) {
-        if (!isCloudConfigured) {
+        if (!isFirebaseConfigured) {
             return@withContext Result.failure(IllegalStateException("Google Maps lookup unavailable offline."))
         }
         try {

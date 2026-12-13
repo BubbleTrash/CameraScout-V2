@@ -34,6 +34,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.auth.SessionState
@@ -41,11 +42,12 @@ import com.example.data.preferences.PreferencesRepository
 import com.example.data.preferences.ThemeMode
 import com.example.ui.UiTestTags
 import com.example.ui.components.CameraScoutConfirmDialog
+import com.example.ui.theme.LocalCameraScoutColors
 import kotlin.math.roundToInt
 
 /**
- * Operational Settings, Covert Stealth dimming/Blackout Veil, Thresholds, and Optional Cloud
- * Account management screen.
+ * Operational Settings, Covert Stealth dimming/Blackout Veil, Thresholds, Optional Cloud
+ * Account, and Direct Gemini Vision AI (BYOK) management screen.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -55,6 +57,7 @@ fun SettingsScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val semantic = LocalCameraScoutColors.current
     val prefs = state.preferences
 
     Column(
@@ -260,6 +263,90 @@ fun SettingsScreen(
                         ) {
                             Text("Sign Out to Local Guest", style = MaterialTheme.typography.labelLarge)
                         }
+                    }
+                }
+            }
+        }
+
+        // 4. Direct Gemini Vision AI (BYOK) Card
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+                .testTag(UiTestTags.SETTINGS_GEMINI_KEY_CARD)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Direct Gemini Vision AI (BYOK)", style = MaterialTheme.typography.titleMedium)
+
+                Text(
+                    text = "Active Vision Engine: ${state.activeVisionBackendLabel} • Key: ${state.maskedGeminiKey}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = state.geminiKeyDraft,
+                    onValueChange = viewModel::onGeminiKeyDraftChanged,
+                    label = { Text("Gemini API Key (AIza...)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    isError = state.geminiKeyIsError,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(UiTestTags.SETTINGS_GEMINI_KEY_INPUT)
+                )
+
+                state.geminiKeyFeedback?.let { feedback ->
+                    Text(
+                        text = feedback,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.geminiKeyIsError) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            semantic.safe
+                        }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = viewModel::saveGeminiApiKey,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { role = Role.Button }
+                            .testTag(UiTestTags.SETTINGS_GEMINI_KEY_SAVE_BTN)
+                    ) {
+                        Text(
+                            text = "Save Key",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = viewModel::clearGeminiApiKey,
+                        enabled = state.hasUserGeminiKey,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { role = Role.Button }
+                            .testTag(UiTestTags.SETTINGS_GEMINI_KEY_CLEAR_BTN)
+                    ) {
+                        Text(
+                            text = "Clear Key",
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             }

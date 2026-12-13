@@ -3,8 +3,8 @@ package com.example.data.repository
 import com.example.core.clock.MonotonicClock
 import com.example.core.clock.SystemMonotonicClock
 import com.example.data.auth.SessionState
+import com.example.data.local.EvidencePhotoStore
 import com.example.data.local.ScanLogDao
-import com.example.data.local.ScanLogEntity
 import com.example.data.local.SyncStatus
 import com.example.data.local.toEntity
 import com.example.data.model.ScanLog
@@ -102,7 +102,8 @@ class OfflineFirstScanLogRepository(
     private val cloudPort: ScanLogCloudSyncPort? = null,
     private val clock: MonotonicClock = SystemMonotonicClock,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val cloudWriteTimeoutMs: Long = 2_500L
+    private val cloudWriteTimeoutMs: Long = 2_500L,
+    private val evidencePhotoStore: EvidencePhotoStore? = null
 ) : ScanLogStore {
 
     private var cloudObserverJob: Job? = null
@@ -129,14 +130,7 @@ class OfflineFirstScanLogRepository(
                     // Offline or transient cloud listener error: local Room SSoT continues uninterrupted
                 }
                 .collect { cloudLogs ->
-                    val entities = cloudLogs.map { log ->
-                        log.toEntity(
-                            ownerUserId = ownerUserId,
-                            syncState = SyncStatus.SYNCED,
-                            nowEpochMs = clock.wallTimeMs()
-                        )
-                    }
-                    scanLogDao.reconcileCloudSnapshot(ownerUserId, entities)
+                    reconcileCloudLogsPreservingLocalEvidence(ownerUserId, cloudLogs)
                 }
         }
     }
@@ -253,13 +247,16 @@ class OfflineFirstScanLogRepository(
                 if (existing == null) {
                     return@withContext Result.success(Unit)
                 }
+                val attachedEvidencePath = existing.evidenceImagePath
                 if (!isCloudEligible(ownerUserId)) {
                     scanLogDao.hardDelete(ownerUserId, logId)
+                    evidencePhotoStore?.deleteEvidence(attachedEvidencePath)
                     return@withContext Result.success(Unit)
                 }
 
                 // Persist tombstone immediately so row disappears from UI & cannot resurrect after restart
                 scanLogDao.markSyncState(ownerUserId, logId, SyncStatus.PENDING_DELETE, clock.wallTimeMs())
+                evidencePhotoStore?.deleteEvidence(attachedEvidencePath)
                 val cloudRes = withTimeoutOrNull(cloudWriteTimeoutMs) {
                     cloudPort?.deleteScanLog(ownerUserId, logId)
                 }
@@ -290,6 +287,7 @@ class OfflineFirstScanLogRepository(
                 } ?: Result.failure(IllegalStateException("Cloud delete timed out"))
                 if (res.isSuccess) {
                     scanLogDao.hardDelete(ownerUserId, tombstone.id)
+                    evidencePhotoStore?.deleteEvidence(tombstone.evidenceImagePath)
                     flushed++
                 } else {
                     lastError = res.exceptionOrNull()
@@ -327,8 +325,36 @@ class OfflineFirstScanLogRepository(
      */
     internal suspend fun handleCloudSnapshot(ownerUserId: String, cloudLogs: List<ScanLog>) {
         if (!isCloudEligible(ownerUserId)) return
-        val entities = cloudLogs.map {
-            it.toEntity(ownerUserId = ownerUserId, syncState = SyncStatus.SYNCED, nowEpochMs = clock.wallTimeMs())
+        reconcileCloudLogsPreservingLocalEvidence(ownerUserId, cloudLogs)
+    }
+
+    private suspend fun reconcileCloudLogsPreservingLocalEvidence(
+        ownerUserId: String,
+        cloudLogs: List<ScanLog>
+    ) {
+        val nowMs = clock.wallTimeMs()
+        // Firestore documents never store local device file paths; preserve any locally attached
+        // evidenceImagePath for matching (id, ownerUserId) rows across cloud snapshot updates.
+        val localEvidenceById = scanLogDao.getVisibleLogsOnce(ownerUserId)
+            .mapNotNull { row ->
+                val path = row.evidenceImagePath?.takeIf { it.isNotBlank() }
+                if (path != null) row.id to path else null
+            }
+            .toMap()
+
+        val entities = cloudLogs.map { cloudLog ->
+            val entity = cloudLog.toEntity(
+                ownerUserId = ownerUserId,
+                syncState = SyncStatus.SYNCED,
+                nowEpochMs = nowMs
+            )
+            val preservedPath = entity.evidenceImagePath?.takeIf { it.isNotBlank() }
+                ?: localEvidenceById[entity.id]
+            if (preservedPath != entity.evidenceImagePath) {
+                entity.copy(evidenceImagePath = preservedPath)
+            } else {
+                entity
+            }
         }
         scanLogDao.reconcileCloudSnapshot(ownerUserId, entities)
     }

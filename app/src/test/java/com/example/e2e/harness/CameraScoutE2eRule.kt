@@ -178,7 +178,10 @@ class CameraScoutE2eRule(
                 persistentDbFileName = it
             }
             Room.databaseBuilder(app, CameraScoutSignatureDatabase::class.java, dbName)
-                .addMigrations(CameraScoutSignatureDatabase.MIGRATION_1_2)
+                .addMigrations(
+                    CameraScoutSignatureDatabase.MIGRATION_1_2,
+                    CameraScoutSignatureDatabase.MIGRATION_2_3
+                )
                 .allowMainThreadQueries()
                 .build()
         } else {

@@ -1,6 +1,8 @@
 package com.example.ui.reports
 
 import android.content.Intent
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -9,11 +11,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,7 +21,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -38,6 +37,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -58,6 +61,7 @@ import com.example.ui.theme.ColorCodedDetectionBadge
 import com.example.ui.theme.LocalCameraScoutColors
 import com.example.ui.theme.TelemetryReadoutLarge
 import com.example.util.formatUs
+import java.io.File
 
 private val REPORT_FILTER_CHIPS = listOf(
     "all" to "All",
@@ -351,6 +355,9 @@ private fun ScanLogCard(
 ) {
     val semantic = LocalCameraScoutColors.current
     val threatColor = semantic.colorForThreat(log.threatLevel)
+    val evidenceThumb = remember(log.evidenceImagePath) {
+        decodeEvidenceThumbnail(log.evidenceImagePath)
+    }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
@@ -364,18 +371,53 @@ private fun ScanLogCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             ColorCodedDetectionBadge(detectionType = log.detectionType, threatLevel = log.threatLevel)
-            Text(
-                text = log.title,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = "${log.roomLocation} • Status: ${log.statusEnum.displayLabel}",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (evidenceThumb != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = log.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${log.roomLocation} • Status: ${log.statusEnum.displayLabel}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Image(
+                        bitmap = evidenceThumb,
+                        contentDescription = "Captured evidence snapshot for ${log.title}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(1.dp, threatColor.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                    )
+                }
+            } else {
+                Text(
+                    text = log.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${log.roomLocation} • Status: ${log.statusEnum.displayLabel}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             // Display ONLY genuinely measured nullable telemetry (zero fabricated -50 dBm or 0.0 uT)
             val measuredParts = buildList {
@@ -830,4 +872,40 @@ private fun PdfExportDialog(
             }
         }
     }
+}
+
+private const val MAX_EVIDENCE_THUMB_EDGE_PX: Int = 256
+private const val MAX_EVIDENCE_THUMB_FILE_BYTES: Long = 2_000_000L
+
+private fun decodeEvidenceThumbnail(
+    path: String?,
+    maxEdgePx: Int = MAX_EVIDENCE_THUMB_EDGE_PX
+): ImageBitmap? {
+    val trimmed = path?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return runCatching {
+        val file = File(trimmed)
+        if (!file.isFile || !file.canRead() || file.length() !in 1L..MAX_EVIDENCE_THUMB_FILE_BYTES) {
+            return@runCatching null
+        }
+        val boundsOpts = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+        val outW = boundsOpts.outWidth
+        val outH = boundsOpts.outHeight
+        if (outW <= 0 || outH <= 0) {
+            return@runCatching null
+        }
+        var sampleSize = 1
+        while (sampleSize < 1024 && ((outW / sampleSize) > maxEdgePx || (outH / sampleSize) > maxEdgePx)) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize
+        }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+            ?.takeIf { it.width > 0 && it.height > 0 }
+            ?: return@runCatching null
+        decoded.asImageBitmap()
+    }.getOrNull()
 }
