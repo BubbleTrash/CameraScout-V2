@@ -132,8 +132,14 @@ class SignatureSyncCoordinator(
                     logWarn("Network reconnect observer stopped: ${error.localizedMessage}")
                 }
                 .collect {
-                    if (hasPendingCloudWorkOrOffline()) {
-                        retryPendingCloudUploads()
+                    try {
+                        if (hasPendingCloudWorkOrOffline()) {
+                            retryPendingCloudUploads()
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        logWarn("Network reconnect flush skipped: ${e.localizedMessage}")
                     }
                 }
         }

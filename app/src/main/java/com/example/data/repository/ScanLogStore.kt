@@ -130,7 +130,13 @@ class OfflineFirstScanLogRepository(
                     // Offline or transient cloud listener error: local Room SSoT continues uninterrupted
                 }
                 .collect { cloudLogs ->
-                    reconcileCloudLogsPreservingLocalEvidence(ownerUserId, cloudLogs)
+                    try {
+                        reconcileCloudLogsPreservingLocalEvidence(ownerUserId, cloudLogs)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Transient Room or teardown/closed-pool error: local SSoT remains intact without crashing IO dispatcher
+                    }
                 }
         }
     }

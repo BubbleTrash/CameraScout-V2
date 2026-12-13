@@ -30,7 +30,7 @@ jobs:
           java-version: '21'
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
 
       - name: Accept Android SDK licenses & install Android 36.1
         run: |
@@ -79,7 +79,7 @@ jobs:
           ./gradlew assembleDebug --stacktrace
 
       - name: Upload Downloadable Debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: CameraScout-v2-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
@@ -99,7 +99,7 @@ jobs:
 
       - name: Upload Test Results Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unit-and-e2e-test-report
           path: app/build/reports/tests/testDebugUnitTest/

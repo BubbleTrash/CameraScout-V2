@@ -41,6 +41,7 @@ import com.example.di.AppContainer
 import com.example.util.MultiModalFusionEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
@@ -49,6 +50,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.rules.ExternalResource
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
@@ -152,10 +154,26 @@ class CameraScoutE2eRule(
      */
     fun simulateProcessRestart() {
         check(usePersistentDbFile) { "simulateProcessRestart() requires usePersistentDbFile = true" }
-        container.release()
+        releaseContainerAndDrainCoroutines()
         database.close()
         dataStoreScope?.cancel()
         buildAndInstallContainer(isRestart = true)
+    }
+
+    private fun releaseContainerAndDrainCoroutines() {
+        val appScopeJob = if (::container.isInitialized) {
+            container.applicationScope.coroutineContext[Job]
+        } else {
+            null
+        }
+        if (::container.isInitialized) {
+            container.release()
+        }
+        if (appScopeJob != null) {
+            runBlocking {
+                withTimeoutOrNull(2_000L) { appScopeJob.join() }
+            }
+        }
     }
 
     private fun buildAndInstallContainer(isRestart: Boolean) {
@@ -232,7 +250,7 @@ class CameraScoutE2eRule(
     }
 
     override fun after() {
-        runCatching { container.release() }
+        runCatching { releaseContainerAndDrainCoroutines() }
         runCatching { database.close() }
         runCatching { dataStoreScope?.cancel() }
         persistentDbFileName?.let { runCatching { app.deleteDatabase(it) } }
